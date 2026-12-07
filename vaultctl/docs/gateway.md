@@ -412,8 +412,20 @@ to a principal — which the current single-stream log cannot.
 P0 → P2 can run in one uid first (process split only) and gain the uid split in
 P3 without changing interfaces.
 
-**Status:** P0 landed — `vaultctl/internal_api.py` (+ wiring in `app.py`,
-`tests/test_internal_api.py`, `VAULT_INTERNAL=1` in the unit). P1 next.
+**Status:** P0 + P1 landed.
+
+- **P0** — `vaultctl/internal_api.py` (+ wiring in `app.py`,
+  `tests/test_internal_api.py`, `VAULT_INTERNAL=1` in the unit).
+- **P1** — `vaultgw/` package (identities, placeholders, policy, store client,
+  admin server, SQLite) + `tests/test_gateway_p1.py`. Human operations are
+  exposed as `python -m vaultgw …` for now; wiring the Go `vaultctl` CLI onto
+  the gateway (§4.3) follows with the proxy in P2.
+  - `enroll` refuses a non-interactive caller and requires a reachable,
+    **unlocked** store (§6) — no self-enrollment, no bypass flag.
+  - The admin/control server refuses to bind anything but loopback unless
+    `VAULTGW_ALLOW_PUBLIC=1` is set explicitly.
+
+P2 next — the forward proxy + placeholder substitution.
 
 ---
 
@@ -440,13 +452,21 @@ Gateway (new, `VAULTGW_*`):
 
 | Env | Default | Meaning |
 | --- | --- | --- |
+| `VAULTGW_AGENT_HOST` | `127.0.0.1` | agent-facing proxy bind |
 | `VAULTGW_AGENT_PORT` | `8789` | agent-facing proxy port |
+| `VAULTGW_ADMIN_HOST` | `127.0.0.1` | human/admin control bind (**loopback only**) |
 | `VAULTGW_ADMIN_PORT` | `8790` | human/admin control port |
 | `VAULTGW_DB` | `~/.local/share/vaultgw/gateway.db` | SQLite path |
 | `VAULTGW_PEPPER_FILE` | `~/.config/vaultgw/pepper` | 0600 HMAC pepper |
 | `VAULTGW_STORE_SOCKET` | from store | path to store internal socket |
+| `VAULTGW_STORE_TOKEN_FILE` | from store | gateway↔store bearer file |
+| `VAULTGW_TOKEN_TTL` | `3600` | default placeholder lifetime (seconds) |
 | `VAULTGW_CA_DIR` | `~/.local/share/vaultgw/ca` | MITM CA cert + key (0600) |
 | `VAULTGW_APPROVAL_TIMEOUT` | `180` | seconds a held request waits |
+
+`VAULTGW_ALLOW_PUBLIC=1` is the only way to bind the control server to a
+non-loopback address; without it the gateway refuses to start. There is no
+override for the enrollment guard: a TTY and an unlocked store are required.
 
 ---
 
