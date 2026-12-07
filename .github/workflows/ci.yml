@@ -34,3 +34,18 @@ jobs:
           cache-dependency-path: vaultctl/web/package-lock.json
       - run: npm ci
       - run: npm run build
+
+  go:
+    runs-on: instabox-medium
+    defaults:
+      run:
+        working-directory: vaultctl/cli
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: vaultctl/cli/go.mod
+          cache-dependency-path: vaultctl/cli/go.sum
+      - run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - run: go vet ./...
+      - run: go test ./...

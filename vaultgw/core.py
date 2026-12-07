@@ -70,6 +70,21 @@ class Gateway:
             self.db.audit("allow", "revoke", principal=name)
         return ok
 
+    def list_principals(self) -> list:
+        """Principals with the token hash stripped — it never leaves here."""
+        out = []
+        for row in self.db.list_principals():
+            out.append({
+                "id": row["id"],
+                "kind": row["kind"],
+                "tier": row["tier"],
+                "expires_at": row.get("expires_at"),
+                "revoked_at": row.get("revoked_at"),
+                "created_at": row.get("created_at"),
+                "active": self.db.principal_active(row),
+            })
+        return out
+
     def revoke_capability(self, placeholder: str) -> bool:
         cap = self.db.capability(placeholder)
         ok = self.db.revoke_capability(placeholder)

@@ -233,6 +233,7 @@ class ServerTests(unittest.TestCase):
             {"name": "OPENROUTER_KEY", "host": "openrouter.ai", "tier_min": "agent"},
         ])
         self.token = self.gw.enroll("t3-agent", tier="agent")
+        self.trusted = self.gw.enroll("operator", kind="human", tier="trusted")
         self.server = make_server(self.cfg, self.gw)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -288,6 +289,38 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 404)
         status, _ = self._request("POST", "/mint", body={"entry": "OPENROUTER_KEY"})
         self.assertEqual(status, 401)
+
+    def test_principals_requires_trusted(self):
+        status, _ = self._request("GET", "/principals")
+        self.assertEqual(status, 401)
+        status, _ = self._request("GET", "/principals", token=self.token)
+        self.assertEqual(status, 403)
+        status, body = self._request("GET", "/principals", token=self.trusted)
+        self.assertEqual(status, 200)
+        ids = {p["id"] for p in body["principals"]}
+        self.assertIn("t3-agent", ids)
+        self.assertIn("operator", ids)
+        # The token hash must never leave the gateway.
+        for p in body["principals"]:
+            self.assertNotIn("token_hash", p)
+
+    def test_revoke_requires_trusted_and_revokes(self):
+        status, _ = self._request("POST", "/revoke", token=self.token,
+                                  body={"name": "t3-agent"})
+        self.assertEqual(status, 403)
+        status, _ = self._request("POST", "/revoke", token=self.trusted, body={})
+        self.assertEqual(status, 400)
+        status, body = self._request("POST", "/revoke", token=self.trusted,
+                                     body={"name": "t3-agent"})
+        self.assertEqual(status, 200)
+        self.assertTrue(body["revoked"])
+        # The agent's identity no longer authenticates.
+        status, _ = self._request("GET", "/whoami", token=self.token)
+        self.assertEqual(status, 401)
+        # Revoking an unknown principal is a clean 404.
+        status, _ = self._request("POST", "/revoke", token=self.trusted,
+                                  body={"name": "nobody"})
+        self.assertEqual(status, 404)
 
 
 class GuardTests(unittest.TestCase):
