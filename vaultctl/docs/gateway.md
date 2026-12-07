@@ -1,0 +1,504 @@
+# Credentials gateway — design spec
+
+> **Status:** draft · **Target:** vaultctl ≥ 0.2 · companion to
+> [security.md](security.md) and [api.md](api.md).
+> This document describes a split-role architecture in which the encrypted
+> store and the agent-facing mediator are separate processes (ideally separate
+> uids), so a consumer never receives a plaintext secret.
+
+---
+
+## 1. Motivation
+
+Today vaultctl is a **pull-model store**. The consumer either:
+
+- calls `vaultctl get` / `GET /api/entries/<name>` and receives the plaintext, or
+- runs `vaultctl exec KEY -- cmd`, which injects the value into the child's
+  environment and masks the child's stdout/stderr.
+
+In both cases the **consumer holds the plaintext**, and masking is best-effort —
+[security.md](security.md) says so explicitly: *"output masking is not
+containment … it prevents accidental echo, not a hostile child."* Any adversary
+inside the consumer — most importantly a prompt-injected LLM agent — can read
+`os.environ` / `/proc/self/environ`, re-encode the value (`base64`, `rev`,
+split lines), or write it straight to a file or socket, and the secret leaves.
+
+The gateway changes the **delivery mechanism**. The consumer never receives the
+plaintext; the value is attached to outgoing requests by a trusted mediator.
+Consumers authenticate with scoped, revocable **capability tokens**, so a leaked
+token is inert outside the mediator.
+
+### Non-goals
+
+- Replacing OAuth for connected apps (no ~75-app catalog).
+- Multi-tenant / team sharing / SSO.
+- Protecting against a **root** adversary or anyone who can read the store's
+  process memory. That is out of scope, as it always was.
+
+---
+
+## 2. Threat-model delta
+
+| Scenario | vaultctl today | with gateway |
+| --- | --- | --- |
+| Agent prints the key | value is in `environ` → printed | env holds only a placeholder token |
+| Agent encodes the value to dodge masking | `base64`/`rev`/newlines bypass the masker | nothing worth encoding is present |
+| Agent writes the value to its own file/socket | masker only covers the child's stdio | value never enters the agent |
+| Agent sends the key to `evil.com` | possible if the child has the value | key is host-pinned to its entry |
+| Agent performs a dangerous action | possible once unlocked | `needs_approval` holds it, `never` blocks |
+| Same-uid process reads the vault file | possible | store runs as a **different uid**; agent cannot reach it |
+
+**Still not solved — the "confused deputy":** the agent can legitimately *use*
+an allowed credential (open a PR, push a commit, spend a token) within the
+scope that credential grants. The value does not leak, but the *power* is still
+exercised. Mitigation is least privilege — small vaults / narrow tiers — not the
+mediator itself. This mirrors the honest framing in [security.md](security.md):
+"vaultctl hides the value, not the power."
+
+---
+
+## 3. Architecture
+
+Two trust roots: the **store** (human master password, zero-knowledge at rest)
+and the **gateway** (agent-facing identity + policy). Three privilege levels.
+
+```
+ agent (uid: agent / sandbox)                 human (uid: admin, TTY)
+   │ HTTPS_PROXY=http://vct_…@127.0.0.1:8789     │ master password (unlock)
+   │ VAULT_IDENTITY=vct_…                         │
+   ▼                                              ▼
+┌────────────────────────────┐  unix socket  ┌───────────────────────────┐
+│ GATEWAY (uid: vaultgw)      │◀─────────────▶│ STORE = vaultctl (uid: vault)│
+│ identity · tokens · policy  │  materialize  │ 0700 · AES-256-GCM         │
+│ forward proxy (MITM CA)     │  scoped auth  │ audit.jsonl · backup GPG   │
+│ SQLite: principals/tokens   │               │ entries(+host,tier_min)    │
+└────────────────────────────┘               └───────────────────────────┘
+   │ substitute vlt_ → real value (host-pinned)
+   ▼
+ upstream host (bound per entry)
+```
+
+| Component | Runs as | Exposes | Holds |
+| --- | --- | --- | --- |
+| `vaultctl` (store) | `uid: vault` | unix socket only (no network) | master key in RAM while unlocked; `credentials.enc` |
+| `vaultgw` (gateway) | `uid: vaultgw` | agent port (127.0.0.1:8789) | identity tokens (hashed), policy, MITM CA key |
+| agent | sandbox / `uid: agent` | — | only placeholder tokens + proxy URL |
+
+### Trust boundaries
+
+- **agent ✗→ store:** cannot read `credentials.enc`, `~/.vault-password`, the
+  socket directory (0700, owner `vaultgw`), or the store process memory.
+- **store ✗→ network:** never serves agent traffic; reached only over the
+  socket, with an authenticated, scoped gateway credential.
+- **gateway = single enforcement point:** every allow/deny/proxy decision is
+  made here. Do not scatter the checks — one place to audit, one place to fix.
+
+---
+
+## 4. Interfaces
+
+### 4.1 store ↔ gateway (internal, over a unix socket)
+
+The store gains an internal surface, bound to a path only `vaultgw` can open
+(directory mode `0700`, owner `vaultgw`). One authenticated consumer: the
+gateway. Authenticated with `X-Store-Token` (a 0600 file both sides read).
+
+| Route (internal) | Method | Purpose |
+| --- | --- | --- |
+| `/internal/entries` | GET | metadata only: `name, host, tier_min, needs_approval, updated` |
+| `/internal/materialize` | GET | `?entry=NAME` → plaintext (or an fd) for the gateway to inject |
+| `/internal/health` | GET | liveness for unit supervision |
+
+Materialization is audited on the store side
+(`action=materialize, name=…, consumer=gateway, decision=allow|deny, reason=…`).
+
+#### Two delivery designs
+
+- **v1 — socket pull (default).** `vaultctl` runs in *service mode* (unlocked);
+  the gateway calls `/internal/materialize` on demand. The store never releases
+  the master key; the gateway never learns it. Simple, but the value is on the
+  hot path and the store must be unlocked while the gateway is running.
+
+- **v2 — envelope re-wrap (offline store).** At human unlock time, the store
+  **re-encrypts** each relevant entry under a key held by the gateway (envelope
+  re-wrap), hands the gateway a ciphertext it can open alone, then the store can
+  be **relocked / taken offline**. This is the ideal form of the split: after one
+  human unlock, the store is no longer reachable at all. More work; deferred to
+  Phase 3+.
+
+### 4.2 agent ↔ gateway
+
+- **Identity** — the agent authenticates to the proxy via `Proxy-Authorization`
+  (so `HTTPS_PROXY=http://vct_…@127.0.0.1:8789` works with curl and most HTTP
+  clients). Alternative for clients that can't set proxy auth: **one loopback
+  port per principal** (e.g. `:8790` → `t3-agent`, `:8791` → `hermes`); the
+  gateway derives the principal from the listening port.
+- **Capability** — `vaultctl token <entry>` (agent-side) mints a placeholder
+  `vlt_…` bound to `(principal, entry)`; the value lives only in the gateway.
+- **Control endpoints** (auth = identity token):
+  - `POST /mint {entry}` → `{placeholder, host}` — only for entries the
+    principal's tier allows.
+  - `GET /whoami` → `{principal, tier, vault}`.
+  - `POST /request {app}` → ask a human to add/provision an item.
+
+### 4.3 human ↔ store / gateway
+
+Existing store CLI keeps working (`get`, `set`, `exec`, `ui`, …). New:
+
+- `vaultctl enroll <name> --tier <tier>` — trusted (TTY, master session);
+  mints an identity token **once**, writes the principal to the gateway.
+- `vaultctl approve <pending-id>` / `deny` — answer a held request.
+- `vaultctl principals` / `revoke <name>` — list / revoke identities.
+- `vaultctl gw-status` — gateway health + pending approvals.
+
+### 4.4 CLI surface (agent side)
+
+When `VAULT_IDENTITY` is set, `vaultctl token <entry>` talks to the gateway, not
+the store — and **always returns a placeholder**, never a value. A separate,
+explicitly-gated `vaultctl get --trusted` remains for the human TTY only.
+
+---
+
+## 5. Data model
+
+### Store additions (entry metadata)
+
+```jsonc
+// credentials store — entries gain two optional fields
+"OPENROUTER_KEY": {
+  "nonce": "…", "ct": "…",
+  "host": "openrouter.ai",   // capability is pinned to this host
+  "tier_min": "agent",       // minimum tier required to use it
+  "needs_approval": false    // dangerous actions wait for a human
+}
+```
+
+The store remains the **source of truth** for `host` / `tier_min` /
+`needs_approval`; the gateway mirrors them (metadata only, never values).
+
+### Gateway tables (SQLite)
+
+```sql
+CREATE TABLE principals (
+  id          TEXT PRIMARY KEY,
+  kind        TEXT NOT NULL,              -- human | agent | service
+  tier        TEXT NOT NULL,              -- trusted | agent | service | none
+  token_hash  TEXT NOT NULL,              -- HMAC-SHA256(pepper, token)
+  expires_at  INTEGER,                    -- NULL = no expiry
+  created_at  INTEGER NOT NULL,
+  revoked_at  INTEGER
+);
+
+CREATE TABLE entries (                     -- mirror of store metadata
+  name           TEXT PRIMARY KEY,
+  host           TEXT,
+  tier_min       TEXT NOT NULL,
+  needs_approval INTEGER NOT NULL DEFAULT 0,
+  updated_at     INTEGER NOT NULL
+);
+
+CREATE TABLE tokens (                      -- capability placeholders (vlt_…)
+  placeholder  TEXT PRIMARY KEY,
+  entry_name   TEXT NOT NULL REFERENCES entries(name),
+  principal_id TEXT NOT NULL REFERENCES principals(id),
+  expires_at   INTEGER NOT NULL,
+  uses_left    INTEGER,                   -- NULL = unlimited
+  created_at   INTEGER NOT NULL
+);
+
+CREATE TABLE pending (                     -- held requests awaiting approval
+  id           TEXT PRIMARY KEY,
+  principal_id TEXT NOT NULL,
+  entry_name   TEXT NOT NULL,
+  method       TEXT, host TEXT, path TEXT,
+  created_at   INTEGER NOT NULL,
+  expires_at   INTEGER NOT NULL,
+  decision     TEXT                       -- NULL | allow | deny
+);
+
+CREATE TABLE audit (
+  ts          INTEGER NOT NULL,
+  request_id  TEXT,
+  principal   TEXT,
+  entry       TEXT,
+  host        TEXT,
+  decision    TEXT,                       -- allow | deny | hold
+  reason      TEXT
+);
+```
+
+`token_hash = HMAC-SHA256(pepper, token)`; `pepper` is a 0600 gateway secret
+(rotate-able, old values kept while rotating — cf. OneCLI's
+`CREDENTIAL_PEPPER_SECRET`). Stealing the gateway DB therefore yields no live
+tokens.
+
+---
+
+## 6. Tokens
+
+Two distinct meanings — keep them separate, or the design degrades back into env
+injection:
+
+- **Identity token** (`vct_…`) — *authentication*. "Who is this caller?"
+  Presented once to establish the principal. Safe to store in the agent's env
+  *because it is a capability*, not a secret: it grants only what the
+  principal's tier allows, is host-pinned downstream, and can be revoked.
+- **Capability placeholder** (`vlt_…`) — *authorization to use one entry*.
+  Printed into the consumer's env in place of the value. Inert outside the
+  gateway; bound to a `(principal, entry)` pair.
+
+Properties (both): opaque, ≥128-bit random, short TTL, individually revocable
+(delete the row), and **bound to scope** — a token that leaks changes nothing
+about what the holder may do.
+
+### Bootstrap / enrollment (the critical path)
+
+Enrollment is the single most security-sensitive operation. If a compromised
+agent can enroll itself, tiers are meaningless. Therefore:
+
+- `vaultctl enroll` requires a **human TTY session with the store unlocked** —
+  the same trust level that can already read every secret.
+- It prints the identity token **exactly once** and never stores the plaintext.
+- Provisioning happens out-of-band: the human runs enroll, then hands the token
+  to the agent (env / secret file). There is no self-service registration.
+
+---
+
+## 7. Policy & enforcement
+
+Coarse tiers first; resist a per-tool matrix until there's a proven need.
+
+| Tier | `get` value | proxy use | delivery |
+| --- | --- | --- | --- |
+| `trusted` | ✅ (human TTY only) | ✅ | direct / fd |
+| `agent` | ❌ | ✅ host-pinned, approval-aware | placeholder + proxy |
+| `service` | ❌ | ✅ narrow scope, no write | fd / credential-file |
+| `none` | ❌ | ❌ | — |
+
+A substitution is allowed only if **all** hold:
+
+1. `principal.tier ≥ entry.tier_min`
+2. the destination **host matches** `entry.host`
+3. the placeholder belongs to this principal and has not expired / run out
+4. `needs_approval` is false, **or** a matching approval exists
+
+Default is **deny**. When the gateway cannot classify a request it does not send
+it (**fail closed**). A request that carries no recognized placeholder passes
+through **unmodified** (the gateway is not a general-purpose confidentiality
+proxy), but a CONNECT to a host tied to no entry is refused outright — the
+gateway must not be an open proxy.
+
+### Approval
+
+If `entry.needs_approval`, the gateway **holds** the request (up to a bounded
+timeout, e.g. 180 s), records a `pending` row, and surfaces it to the human.
+On approval the request proceeds; on deny or timeout it is dropped. Reads and
+idempotent calls should not require approval — only mutating/dangerous ones.
+
+---
+
+## 8. Flows
+
+**Enroll** (human, TTY):
+`vaultctl enroll t3-agent --tier agent`
+→ store mints `vct_…`, writes `principals` row in the gateway, prints token once.
+
+**Mint** (agent):
+`VAULT_IDENTITY=vct_… vaultctl token openrouter_key`
+→ gateway `/mint` checks tier → returns `vlt_…` bound to principal+entry.
+
+**Use** (agent):
+`curl https://openrouter.ai/api/v1/… -H "Authorization: Bearer $OPENROUTER"`
+→ proxy sees `vlt_…` → checks principal/host/approval → replaces with the real
+key → forwards; audit row written with the principal. The upstream log shows
+the real key; the agent's log/context/environ show only `vlt_…`.
+
+**Revoke** (human):
+`vaultctl revoke t3-agent` (or `lock`) → identity rows deleted → every
+placeholder for that principal stops resolving.
+
+**Lock** → store clears its session; gateway may keep placeholders but
+`materialize` now returns `locked`, so nothing can be injected until the human
+re-unlocks.
+
+---
+
+## 9. Delivery tiers (by consumer type)
+
+| Consumer | Mechanism | Value enters consumer? |
+| --- | --- | --- |
+| HTTP tools (curl, SDKs, LLM APIs) | gateway proxy + placeholder | no |
+| Non-HTTP tools needing raw bytes (DB drivers, signers) | `exec --fd KEY=3` / `--credfile` (env holds only the fd/path) | at read time only |
+| Trusted human shell | `get` (existing) | yes, by choice |
+
+The `--fd` / `--credfile` tier mimics `systemd LoadCredential=`: the value sits
+in an inherited memfd/pipe (or a 0400 file in a per-process dir), read once then
+sealed; it never appears in `/proc/environ`, `ps e`, shell history, or a
+transcript. It **does** enter the consumer's memory at the moment of use — a
+deliberate, documented trade-off for consumers that cannot speak HTTP.
+
+---
+
+## 10. Audit & observability
+
+Two streams, correlated by `request_id`:
+
+- **store:** `materialize` events — *which gateway fetch, which entry, allow/deny*.
+- **gateway:** `audit` — *which principal, which entry, which host, decision*.
+
+Neither ever records a value. Correlation lets an operator answer "agent X used
+entry E on host H at time T, and the store served it", and attribute decisions
+to a principal — which the current single-stream log cannot.
+
+---
+
+## 11. TLS / MITM handling
+
+- The gateway is a forward proxy on loopback. Plain-HTTP upstreams need no
+  interception; HTTPS upstreams (almost all real APIs) require **TLS
+  interception** to read the method/path/headers for policy and substitution.
+- Use **mitmproxy** (Python) as the proxy engine — it already handles CONNECT,
+  TLS interception, streaming and HTTP/2 correctly — and implement policy +
+  substitution as a small **addon**. This keeps bespoke, security-critical code
+  to a minimum.
+- The MITM **CA private key** is a gateway secret (0600). Distribute the CA
+  **into each agent's sandbox trust store only** — never into the host-wide
+  trust store.
+- Refuse CONNECT to any host not bound to an entry (open-proxy protection).
+
+---
+
+## 12. Failure modes (all fail closed)
+
+| Condition | Behaviour |
+| --- | --- |
+| Store locked / unreachable | `materialize` fails → request dropped (never sent without the key) |
+| Gateway cannot classify a request | no substitution; if it is a CONNECT to an unbound host → refused |
+| Token expired / revoked / unknown | treat as unauthenticated → deny |
+| Approval timed out | request dropped |
+| Host mismatch | deny (no substitution) |
+| Gateway DB corrupted / pepper missing | deny all (tokens unverifiable) |
+
+---
+
+## 13. Security considerations & limitations
+
+- **Enrollment is the root.** Everything reduces to: only a human TTY session
+  can enroll. Guard that path.
+- **The gateway is on the hot path** and holds the MITM CA key; a gateway
+  compromise yields the scoped set it can materialize. Keep its store credential
+  **narrow** (which entries it may fetch) and audit both sides.
+- **`service` tier still delivers raw bytes** (fd) — a hostile service consumer
+  can exfiltrate at read time. Only `agent` + proxy truly never releases a value.
+- **Confused deputy remains** — see §2.
+- **`get --trusted` remains a footgun** for any shell running as the human uid;
+  it exists only because the human is allowed to see their own secrets.
+- **Single-uid fallback.** Until the uid/sandbox split (Phase 3) is in place,
+  the tier system is only as strong as the OS user boundary — on a single-uid
+  host it is hygiene, not isolation. State this plainly in deployment notes.
+
+---
+
+## 14. Phased plan
+
+| Phase | Deliverable | Security-critical |
+| --- | --- | --- |
+| **P0** | store internal surface (`/internal/entries`, `/materialize`) over a unix socket + scoped token; run store as its own unit | ✔ internal auth |
+| **P1** | gateway skeleton: principals, identity tokens, `enroll`, `/mint`, SQLite schema | ✔ token hashing / enroll |
+| **P2** | forward proxy + placeholder substitution + host-pinning + audit | ✔ |
+| **P3** | uid split (`DynamicUser=`, `LoadCredential=`), per-sandbox CA, approval flow, TTL/revocation, audit correlation | ✔ |
+| **P4** | optional `--fd`/`--credfile` delivery; v2 envelope re-wrap | ⚠ raw-bytes path |
+
+P0 → P2 can run in one uid first (process split only) and gain the uid split in
+P3 without changing interfaces.
+
+**Status:** P0 + P1 landed.
+
+- **P0** — `vaultctl/internal_api.py` (+ wiring in `app.py`,
+  `tests/test_internal_api.py`, `VAULT_INTERNAL=1` in the unit).
+- **P1** — `vaultgw/` package (identities, placeholders, policy, store client,
+  admin server, SQLite) + `tests/test_gateway_p1.py`. Human operations are
+  exposed as `python -m vaultgw …` for now; wiring the Go `vaultctl` CLI onto
+  the gateway (§4.3) follows with the proxy in P2.
+  - `enroll` refuses a non-interactive caller and requires a reachable,
+    **unlocked** store (§6) — no self-enrollment, no bypass flag.
+  - The admin/control server refuses to bind anything but loopback unless
+    `VAULTGW_ALLOW_PUBLIC=1` is set explicitly.
+
+P2 next — the forward proxy + placeholder substitution.
+
+---
+
+## 15. Configuration
+
+Store (new):
+
+| Env | Default | Meaning |
+| --- | --- | --- |
+| `VAULT_INTERNAL` | `0` | `1` enables the internal surface (the unit sets it) |
+| `VAULT_INTERNAL_SOCKET` | `$VAULT_DATA_DIR/internal.sock` | unix socket path |
+| `VAULT_INTERNAL_TOKEN_FILE` | `$VAULT_DATA_DIR/internal.token` | gateway↔store bearer (created `0600`) |
+| `VAULT_INTERNAL_SCOPE` | *(none)* | glob allow-list of entries the gateway may materialize, e.g. `OPENROUTER_*,NOUS_*` (empty = all) |
+
+Service mode note: the internal surface borrows the key from a live session, so
+the store must be **unlocked** for materialization to work (locked → `423`).
+Browser sessions expire after `VAULT_SESSION_TTL` (30 min by default) and the
+internal surface never refreshes them. A service deployment therefore wants a
+long TTL now, and a proper **service unlock** (master password read once from a
+systemd `LoadCredential=` file at start) in P3. Until then the honest options are
+a long TTL or unlocking the store by hand after each restart.
+
+Gateway (new, `VAULTGW_*`):
+
+| Env | Default | Meaning |
+| --- | --- | --- |
+| `VAULTGW_AGENT_HOST` | `127.0.0.1` | agent-facing proxy bind |
+| `VAULTGW_AGENT_PORT` | `8789` | agent-facing proxy port |
+| `VAULTGW_ADMIN_HOST` | `127.0.0.1` | human/admin control bind (**loopback only**) |
+| `VAULTGW_ADMIN_PORT` | `8790` | human/admin control port |
+| `VAULTGW_DB` | `~/.local/share/vaultgw/gateway.db` | SQLite path |
+| `VAULTGW_PEPPER_FILE` | `~/.config/vaultgw/pepper` | 0600 HMAC pepper |
+| `VAULTGW_STORE_SOCKET` | from store | path to store internal socket |
+| `VAULTGW_STORE_TOKEN_FILE` | from store | gateway↔store bearer file |
+| `VAULTGW_TOKEN_TTL` | `3600` | default placeholder lifetime (seconds) |
+| `VAULTGW_CA_DIR` | `~/.local/share/vaultgw/ca` | MITM CA cert + key (0600) |
+| `VAULTGW_APPROVAL_TIMEOUT` | `180` | seconds a held request waits |
+
+`VAULTGW_ALLOW_PUBLIC=1` is the only way to bind the control server to a
+non-loopback address; without it the gateway refuses to start. There is no
+override for the enrollment guard: a TTY and an unlocked store are required.
+
+---
+
+## 16. Testing
+
+- **Unit:** token hashing/rotation, tier comparison, host matching, placeholder
+  binding, approval timeout, revocation.
+- **Integration:** enroll → mint → proxy substitution → upstream sees the key;
+  assert the agent's `environ`, stdout and context contain only `vlt_…`.
+- **Negative:** expired/revoked token, host mismatch, unbound CONNECT, store
+  locked mid-request, approval denied — every case must fail closed.
+- **Injection drill:** a "malicious" test consumer tries `printenv`, `base64`,
+  `/proc/self/environ`, writes the env value to a file, and tries a request to a
+  second host — none may yield the real key.
+
+---
+
+## 17. Decisions (locked 2026-12-07)
+
+These were open questions; the defaults below are now **locked** (revisitable,
+but treated as the current design):
+
+1. **Delivery** — **v1 socket pull**. Envelope re-wrap (v2) is deferred to P4.
+   The store stays unlocked (service mode) while the gateway runs.
+2. **Identity presentation** — **`Proxy-Authorization`** on the proxy
+   (`HTTPS_PROXY=http://vct_…@127.0.0.1:8789`). Per-principal loopback ports
+   remain a documented fallback for clients that can't send proxy auth.
+3. **Gateway engine** — **mitmproxy (Python) addon + SQLite**. Least bespoke
+   crypto; the addon is the single enforcement point.
+4. **Tiers** — **`trusted / agent / service / none`**. Add a `read-only agent`
+   only if a concrete need appears.
+5. **Approval surface** — **CLI first** (`vaultctl approve` / `deny`); mirror
+   into `vaultweb` later.
+6. **Metadata sync** — **store → gateway, one way**. The store is the source of
+   truth for `host` / `tier_min` / `needs_approval`; the gateway mirrors them.
