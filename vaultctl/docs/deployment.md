@@ -86,8 +86,9 @@ sudo -u vaultgw -H "$ROOT/vaultgw-run" enroll <name> --tier agent
 ```
 
 Operate the approval queue over loopback with the CLI (`vaultctl pending`,
-`vaultctl approve <id>`) or as the gateway user. The admin server stays
-loopback-only; see [gateway.md](gateway.md) for the full spec.
+`vaultctl approve <id>`) or as the gateway user, or use the optional web console
+(`vaultctl/web`, port `8788`) with a trusted `vct_…` token. The admin server
+stays loopback-only; see [gateway.md](gateway.md) for the full spec.
 
 ## Backups
 

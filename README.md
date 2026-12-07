@@ -20,7 +20,7 @@ your machine. A CLI + TUI for humans, and a credentials gateway so agents can
 | --- | --- | --- |
 | **store** | Flask API + encrypted `credentials.enc`. The only holder of the master key. | `vaultctl/` |
 | **`vaultctl` CLI + TUI** | One static Go binary: every command plus a full-screen dashboard. | `vaultctl/cli/` |
-| **web UI** | Optional Svelte SPA (browser front-end). | `vaultctl/web/` |
+| **web UI** | Optional Svelte console: manage the store and decide gateway approvals. | `vaultctl/web/` |
 | **credentials gateway** | Split-role mediator so an agent gets a *capability*, never a value. | `vaultgw/` |
 
 New here? Read this file. It has two audiences:
@@ -45,13 +45,18 @@ cd vaultctl
 VAULT_REAL=1 ./run.sh --daemon  # the real encrypted store
 ```
 
-The web UI is optional:
+The web console is optional. It is one SPA with two same-origin upstreams — the
+store (`/api`) and the gateway admin plane (`/gw`) — so it can manage
+credentials, decide held approvals and revoke principals in one place:
 
 ```bash
-cd vaultctl/web && npm ci && npm run build && python3 serve.py   # :8788
+cd vaultctl/web && npm ci && npm run build
+VAULT_URL=http://127.0.0.1:8787 VAULTGW_URL=http://127.0.0.1:8790 python3 serve.py   # :8788
 ```
 
-Open the web UI to set a master password on first run, or do it from the CLI.
+Open the console to set a master password on first run (or do it from the CLI).
+Approvals and Principals need a **trusted** `vct_…` token pasted into the connect
+card; enrollment itself stays on the CLI.
 
 > ⚠️ If you lose the master password, the data is gone. That is not a bug —
 > it is the threat model.
