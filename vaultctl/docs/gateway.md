@@ -149,27 +149,56 @@ value.
   gateway derives the principal from the listening port.
 - **Capability** — `vaultctl token <entry>` (agent-side) mints a placeholder
   `vlt_…` bound to `(principal, entry)`; the value lives only in the gateway.
-- **Control endpoints** (auth = identity token):
-  - `POST /mint {entry}` → `{placeholder, host}` — only for entries the
-    principal's tier allows.
-  - `GET /whoami` → `{principal, tier, vault}`.
-  - `POST /request {app}` → ask a human to add/provision an item.
+- **Control endpoints** (auth = identity token, `Authorization: Bearer vct_…`):
+  - `GET /health` → `{ok, store_unlocked}` — no auth.
+  - `GET /whoami` → `{principal, kind, tier}`.
+  - `POST /mint {entry}` → `{placeholder, entry, host, expires_at, uses_left,
+    needs_approval}` — only for entries the principal's tier allows.
+  - `GET /pending`, `POST /approve {id}`, `POST /deny {id}` — approvals, for a
+    **`trusted`** identity only (an agent gets `403`).
+  - `GET /principals`, `POST /revoke {name}` — identity admin, `trusted` only;
+    the token hash is never returned.
+
+  Anything unrecognised is denied (fail-closed). There is deliberately **no**
+  enrollment route — see §4.3.
+
 
 ### 4.3 human ↔ store / gateway
 
-Existing store CLI keeps working (`get`, `set`, `exec`, `ui`, …). New:
+The store CLI keeps working (`status`, `get`, `set`, `exec`, `ui`, …). The Go
+`vaultctl` CLI now also speaks the gateway admin API (§4.2), so agents and
+humans use one binary:
 
-- `vaultctl enroll <name> --tier <tier>` — trusted (TTY, master session);
-  mints an identity token **once**, writes the principal to the gateway.
-- `vaultctl approve <pending-id>` / `deny` — answer a held request.
-- `vaultctl principals` / `revoke <name>` — list / revoke identities.
-- `vaultctl gw-status` — gateway health + pending approvals.
+- `vaultctl token <entry>` — mint a placeholder (§4.4); the value stays in the
+  gateway.
+- `vaultctl whoami` — the principal/kind/tier behind the current identity.
+- `vaultctl gw-status` — gateway health, store lock state and pending count.
+- `vaultctl pending` / `approve <id>` / `deny <id>` — answer held requests
+  (`trusted` identity only).
+- `vaultctl principals` / `revoke <name>` — list / revoke identities
+  (`trusted` identity only; the token hash is never returned).
+
+**Enrollment is not a route.** It is the root of trust, so it stays on the local
+operator CLI — `vaultgw enroll <name> --tier <tier>` as the gateway user,
+requiring a TTY and an unlocked store (§6). No HTTP surface, no CLI flag, can
+mint a new identity.
 
 ### 4.4 CLI surface (agent side)
 
-When `VAULT_IDENTITY` is set, `vaultctl token <entry>` talks to the gateway, not
-the store — and **always returns a placeholder**, never a value. A separate,
-explicitly-gated `vaultctl get --trusted` remains for the human TTY only.
+An agent holds a `vct_…` identity token, resolved in this order:
+
+1. `--identity-file <path>` (a `0600` file — preferred; `argv` is world-readable)
+2. `--identity <token>`
+3. `$VAULT_IDENTITY_FILE`
+4. `$VAULT_IDENTITY`
+
+The base URL is `--gw-url` or `$VAULT_GW_URL`, defaulting to
+`http://127.0.0.1:8790`; the client never uses a system proxy (the admin API is
+loopback-only). With an identity set, `vaultctl token <entry>` talks to the
+gateway and **always prints a placeholder**, never a value (`--json`/non-TTY
+output is the bare `vlt_…` on one line, for pipes). A value only ever reaches a
+consumer through the proxy or the explicitly-gated raw-delivery path (§9).
+
 
 ---
 
@@ -378,9 +407,24 @@ Only the `trusted` and `service` tiers may use raw delivery; an `agent` is
 refused (`tier_not_deliverable`) and must go through the proxy, which never
 releases a value. A `needs_approval` entry requires a live single-shot approval,
 consumed on the delivery. The child sees the fd number or file path (never the
-value) and a credential file is removed when it exits. The operator-side
-`exec --fd` mirror on the Go `vaultctl` CLI remains a follow-up; the gateway
-command is the enforcement point.
+value) and a credential file is removed when it exits.
+
+The **operator-side mirror** on the Go `vaultctl` CLI landed in **P5**. It sources
+the value from the **store** (the operator is the trusted holder of the master
+key) and delivers it the same way — never through the environment:
+
+```sh
+vaultctl exec DBURL --fd DBURL_FD -- migrate            # child reads fd 3 (Var=3)
+vaultctl exec DBURL --credfile DBURL_FILE -- python …   # env holds the path only
+```
+
+`--fd VAR` passes the value on inherited fd 3 and sets `VAR=3`; only fd 3 is
+accepted (a single `cmd.ExtraFiles[0]` maps to child fd 3). `--credfile VAR`
+writes a `0400` file in a fresh `0700` dir and sets `VAR` to its path. Both are
+mutually exclusive with `--env`, and the child's stdout/stderr still pass through
+the secret masker. The gateway's `vaultgw deliver` remains the enforcement point
+for consumers that hold only a `vct_…` identity token.
+
 
 ---
 
@@ -468,11 +512,12 @@ to a principal — which the current single-stream log cannot.
 | **P2** | forward proxy + placeholder substitution + host-pinning + audit | ✔ |
 | **P3** | uid split (`DynamicUser=`, `LoadCredential=`), per-sandbox CA, approval flow, TTL/revocation, audit correlation | ✔ |
 | **P4** | optional `--fd`/`--credfile` delivery; v2 envelope re-wrap | ⚠ raw-bytes path |
+| **P5** | Go CLI gateway surface (`token`, `whoami`, `gw-status`, `pending`, `approve`, `deny`, `principals`, `revoke`) + operator `exec --fd`/`--credfile` mirror | ⚠ raw-bytes path / authn |
 
 P0 → P2 can run in one uid first (process split only) and gain the uid split in
 P3 without changing interfaces.
 
-**Status:** P0 + P1 + P2 + P3 + P4 landed.
+**Status:** P0 + P1 + P2 + P3 + P4 + P5 landed.
 
 - **P0** — `vaultctl/internal_api.py` (+ wiring in `app.py`,
   `tests/test_internal_api.py`, `VAULT_INTERNAL=1` in the unit).
@@ -546,6 +591,29 @@ P3 without changing interfaces.
   - `tests/test_gateway_p4.py` (29 tests) covers the codec, envelope-preferred
     materialization and fail-closed behaviour, the re-wrap sync and offline
     path, delivery policy, and the fd/credfile mechanism.
+
+- **P5** — the Go `vaultctl` CLI side of the gateway and the operator delivery
+  mirror.
+  - **Gateway client** — `vaultctl/cli/internal/gw` speaks the admin API over
+    loopback (no system proxy), resolving the identity from
+    `--identity[-file]` / `$VAULT_IDENTITY[_FILE]` and failing locally with
+    `ErrNoIdentity` before any request when none is set. `Health` needs no
+    identity; every other call requires one.
+  - **Commands** (`vaultctl/cli/cmd/gateway.go`) — `token <entry>`, `whoami`,
+    `gw-status`, `pending`, `approve <id>`, `deny <id>`, `principals`,
+    `revoke <name>`; the last four require a **`trusted`** identity. Non-TTY
+    output is JSON (or the bare placeholder for `token`). `enroll` is not
+    exposed here — it stays `vaultgw enroll` (§4.3, §6).
+  - **Admin routes** — `server.py` gains `GET /principals` and
+    `POST /revoke` (both `trusted`-only); `core.py` gains `list_principals`
+    (token hash stripped) alongside the existing `revoke`.
+  - **Operator `exec` mirror** — `exec --fd VAR[=3]` / `--credfile VAR`
+    (`cmd/actions.go`, `internal/deliver`): the value comes from the **store**
+    and is delivered on inherited fd 3 or as a `0400` file, never in the
+    environment. The secret masker still wraps the child's output.
+  - **Tests** — `internal/gw/gw_test.go`, `internal/deliver/deliver_test.go`
+    and `cmd/actions_test.go`; run with `go test ./...`.
+
 
 ---
 
@@ -689,6 +757,13 @@ tests need `mitmproxy` (`pip install mitmproxy`) and are skipped without it; the
 rest run everywhere. P3 adds `tests/test_gateway_p3.py` (approvals, TTL/revoke,
 audit correlation, trusted-only routes) and `tests/test_gateway_ca.py`, plus the
 live approval path in `tests/test_gateway_proxy.py`.
+
+The Go CLI has its own tests under `vaultctl/cli`; run them with
+`cd vaultctl/cli && go test ./...`. P5 adds `internal/gw/gw_test.go` (the admin
+client against an `httptest` server, identity precedence),
+`internal/deliver/deliver_test.go` (fd/credfile mechanics, permissions) and
+`cmd/actions_test.go` (`--fd` parsing).
+
 
 - **Unit:** token hashing/rotation, tier comparison, host matching, placeholder
   binding, approval timeout, revocation.

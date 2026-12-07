@@ -12,9 +12,13 @@ handles identity and capability minting:
 | `GET /pending` | **trusted** identity | open held requests awaiting approval |
 | `POST /approve {id}` | **trusted** identity | approve a held request |
 | `POST /deny {id}` | **trusted** identity | deny a held request |
+| `GET /principals` | **trusted** identity | principal list, token hash stripped |
+| `POST /revoke {name}` | **trusted** identity | revoke a principal + purge its tokens |
 
-Fail-closed: anything unrecognised is denied. The approval routes require a
-`trusted`-tier principal, i.e. the human operator — never an agent.
+Fail-closed: anything unrecognised is denied. The approval and principal routes
+require a `trusted`-tier principal, i.e. the human operator — never an agent.
+Enrollment is deliberately **not** a route: it is the root of trust and stays on
+the local operator CLI (`vaultgw enroll`, TTY + unlocked store, §6).
 """
 from __future__ import annotations
 
@@ -99,6 +103,11 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             self._reply(200, {"pending": self.gateway.pending_approvals()})
             return
+        if self.path == "/principals":
+            if not self._require_trusted():
+                return
+            self._reply(200, {"principals": self.gateway.list_principals()})
+            return
         self._reply(404, {"error": "not found"})
 
     def do_POST(self):
@@ -127,6 +136,18 @@ class _Handler(BaseHTTPRequestHandler):
             decision = "allow" if self.path == "/approve" else "deny"
             status, payload = self.gateway.decide_approval(pending_id, decision)
             self._reply(status, payload)
+            return
+        if self.path == "/revoke":
+            if not self._require_trusted():
+                return
+            name = data.get("name", "")
+            if not isinstance(name, str) or not name:
+                self._reply(400, {"error": "name is required"})
+                return
+            if not self.gateway.revoke(name):
+                self._reply(404, {"error": "unknown principal"})
+                return
+            self._reply(200, {"principal": name, "revoked": True})
             return
         self._reply(404, {"error": "not found"})
 

@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/spf13/cobra"
 
 	"github.com/ktypez/vaultctl/cli/internal/client"
+	"github.com/ktypez/vaultctl/cli/internal/deliver"
 	"github.com/ktypez/vaultctl/cli/internal/spin"
 	"github.com/ktypez/vaultctl/cli/internal/theme"
 )
@@ -53,21 +55,36 @@ var copyCmd = &cobra.Command{
 
 // ------------------------------------------------------------------- exec
 
-var execEnv string
+var (
+	execEnv      string
+	execFD       string
+	execCredFile string
+)
 
 var execCmd = &cobra.Command{
-	Use:   "exec <name> [--env VAR] -- <command> [args...]",
+	Use:   "exec <name> [--env VAR | --fd VAR[=3] | --credfile VAR] -- <command> [args...]",
 	Short: "Run a command with the secret injected (child output masked)",
-	Long: "Inject a secret into a child process environment and stream its\n" +
-		"output with the secret redacted. The value is never printed.",
+	Long: "Inject a secret into a child process and stream its output with the\n" +
+		"secret redacted. The value is never printed.\n\n" +
+		theme.Dim.Render("--env VAR        place the value in VAR (default: the entry name)\n") +
+		theme.Dim.Render("--fd VAR         pass the value on inherited fd 3; VAR holds only \"3\"\n") +
+		theme.Dim.Render("--credfile VAR   write a 0400 file; VAR holds only its path\n\n") +
+		theme.Dim.Render("The fd and credfile modes keep the value out of the environment\n") +
+		theme.Dim.Render("entirely (docs/gateway.md §9)."),
 	Args: cobra.MinimumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		dash := cmd.ArgsLenAtDash()
-		if dash < 0 {
-			return fmt.Errorf("usage: vaultctl exec <name> [--env VAR] -- <command> [args...]")
-		}
 		if dash < 1 {
-			return fmt.Errorf("usage: vaultctl exec <name> [--env VAR] -- <command> [args...]")
+			return fmt.Errorf("usage: vaultctl exec <name> [--env VAR | --fd VAR | --credfile VAR] -- <command> [args...]")
+		}
+		modes := 0
+		for _, s := range []string{execEnv, execFD, execCredFile} {
+			if s != "" {
+				modes++
+			}
+		}
+		if modes > 1 {
+			return fmt.Errorf("--env, --fd and --credfile are mutually exclusive")
 		}
 		name := args[0]
 		child := args[dash:]
@@ -87,16 +104,42 @@ var execCmd = &cobra.Command{
 			return err
 		}
 
-		varname := execEnv
-		if varname == "" {
-			varname = name
-		}
-
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		c := exec.CommandContext(ctx, child[0], child[1:]...)
-		c.Env = append(os.Environ(), varname+"="+value)
 		c.Stdin = os.Stdin
+
+		// cleanup runs explicitly below because os.Exit (used to propagate the
+		// child's status) skips deferred calls, and a leftover credential file
+		// must not survive the child.
+		var cleanup func()
+		switch {
+		case execFD != "":
+			varname, fdnum, err := parseFD(execFD)
+			if err != nil {
+				return err
+			}
+			d, err := deliver.NewFD(value)
+			if err != nil {
+				return err
+			}
+			cleanup = func() { d.Close() }
+			c.ExtraFiles = []*os.File{d.File}
+			c.Env = append(os.Environ(), fmt.Sprintf("%s=%d", varname, fdnum))
+		case execCredFile != "":
+			d, err := deliver.NewCredFile(value, "secret")
+			if err != nil {
+				return err
+			}
+			cleanup = func() { d.Close() }
+			c.Env = append(os.Environ(), execCredFile+"="+d.Path)
+		default:
+			varname := execEnv
+			if varname == "" {
+				varname = name
+			}
+			c.Env = append(os.Environ(), varname+"="+value)
+		}
 
 		masker := client.NewMasker(value)
 		// Always mask: "the value is never printed" is a documented
@@ -108,6 +151,9 @@ var execCmd = &cobra.Command{
 		err := c.Run()
 		outWriter.Flush()
 		errWriter.Flush()
+		if cleanup != nil {
+			cleanup()
+		}
 		if err == nil {
 			return nil
 		}
@@ -116,6 +162,24 @@ var execCmd = &cobra.Command{
 		}
 		return err
 	},
+}
+
+// parseFD parses "--fd VAR" or "--fd VAR=N" and returns the child env name and
+// descriptor number. A single credential maps to ExtraFiles[0], i.e. child fd
+// 3, so only 3 is accepted.
+func parseFD(spec string) (string, int, error) {
+	name, numStr := spec, "3"
+	if i := strings.IndexByte(spec, '='); i >= 0 {
+		name, numStr = spec[:i], spec[i+1:]
+	}
+	if name == "" {
+		return "", 0, fmt.Errorf("--fd needs a variable name, e.g. --fd VAR or --fd VAR=3")
+	}
+	n, err := strconv.Atoi(numStr)
+	if err != nil || n != 3 {
+		return "", 0, fmt.Errorf("--fd supports only fd 3 for a single credential, got %q", numStr)
+	}
+	return name, n, nil
 }
 
 // maskWriter wraps an io.Writer and redacts the secret, line-buffered so
