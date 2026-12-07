@@ -1,10 +1,14 @@
 # Credentials gateway — design spec
 
-> **Status:** draft · **Target:** vaultctl ≥ 0.2 · companion to
+> **Status:** P0–P5 landed · **Target:** vaultctl ≥ 0.2 · companion to
 > [security.md](security.md) and [api.md](api.md).
 > This document describes a split-role architecture in which the encrypted
 > store and the agent-facing mediator are separate processes (ideally separate
 > uids), so a consumer never receives a plaintext secret.
+>
+> **Just want to use it?** See [for-agents.md](for-agents.md) for the agent
+> contract and the [README](../../README.md) for the human quick start. This
+> file is the internal spec.
 
 ---
 

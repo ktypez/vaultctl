@@ -34,7 +34,7 @@ import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler
 
-__all__ = ["ensure_token", "entry_allowed", "start"]
+__all__ = ["start"]
 
 
 def ensure_token(path: str, mode: int = 0o600, gid=None) -> str:

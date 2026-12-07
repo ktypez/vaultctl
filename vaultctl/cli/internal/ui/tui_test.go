@@ -11,6 +11,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/ktypez/vaultctl/cli/internal/client"
+	"github.com/ktypez/vaultctl/cli/internal/gw"
 )
 
 // fake is an in-memory Vault for driving the TUI without a backend.
@@ -51,6 +52,51 @@ func (f *fake) Delete(name string) error { delete(f.data, name); return nil }
 
 func (f *fake) Audit(n int) ([]client.AuditRecord, error) {
 	return []client.AuditRecord{{TS: "2026-11-14T07:00:00Z", Action: "get", Name: "A", Decision: "allow"}}, nil
+}
+
+// fakeGateway is an in-memory gateway for the dashboard tests.
+type fakeGateway struct {
+	health           gw.Health
+	who              gw.Whoami
+	healthErr        error
+	whoErr           error
+	pending          []gw.Pending
+	pendErr          error
+	approved, denied []string
+}
+
+func (g *fakeGateway) URL() string { return "http://fake-gw" }
+
+func (g *fakeGateway) Health() (gw.Health, error) { return g.health, g.healthErr }
+func (g *fakeGateway) Whoami() (gw.Whoami, error) { return g.who, g.whoErr }
+
+func (g *fakeGateway) Pending() ([]gw.Pending, error) {
+	if g.pendErr != nil {
+		return nil, g.pendErr
+	}
+	return g.pending, nil
+}
+
+func (g *fakeGateway) Approve(id string) error {
+	g.approved = append(g.approved, id)
+	g.drop(id)
+	return nil
+}
+
+func (g *fakeGateway) Deny(id string) error {
+	g.denied = append(g.denied, id)
+	g.drop(id)
+	return nil
+}
+
+func (g *fakeGateway) drop(id string) {
+	kept := g.pending[:0]
+	for _, p := range g.pending {
+		if p.ID != id {
+			kept = append(kept, p)
+		}
+	}
+	g.pending = kept
 }
 
 // pump feeds a message through Update and resolves any returned command.
@@ -151,7 +197,7 @@ func newTestModel(t *testing.T) *Model {
 		"ALPHA": "value-alpha",
 		"BETA":  "value-beta",
 		"GAMMA": "value-gamma",
-	}))
+	}), nil)
 	m.width, m.height = 80, 24
 	return settle(t, m, m.Init())
 }
@@ -222,7 +268,7 @@ func TestAuditMode(t *testing.T) {
 
 func TestAddEntry(t *testing.T) {
 	f := newFake(nil)
-	m := newModel(f)
+	m := newModel(f, nil)
 	m.width, m.height = 80, 24
 	m = settle(t, m, m.Init())
 
@@ -247,7 +293,7 @@ func TestAddEntry(t *testing.T) {
 
 func TestDeleteEntry(t *testing.T) {
 	f := newFake(map[string]string{"DOOMED": "x"})
-	m := newModel(f)
+	m := newModel(f, nil)
 	m.width, m.height = 80, 24
 	m = settle(t, m, m.Init())
 
@@ -267,7 +313,7 @@ func TestDeleteEntry(t *testing.T) {
 
 func TestRenameEntry(t *testing.T) {
 	f := newFake(map[string]string{"OLD": "keepme"})
-	m := newModel(f)
+	m := newModel(f, nil)
 	m.width, m.height = 80, 24
 	m = settle(t, m, m.Init())
 
@@ -290,5 +336,112 @@ func TestRenameEntry(t *testing.T) {
 	}
 	if got := f.data["NEW"]; got != "keepme" {
 		t.Fatalf("renamed value = %q, want keepme", got)
+	}
+}
+
+// newTestGatewayModel builds a dashboard with a fake gateway at 80x24.
+func newTestGatewayModel(t *testing.T, g *fakeGateway) *Model {
+	t.Helper()
+	m := newModel(newFake(map[string]string{"ALPHA": "a"}), g)
+	m.width, m.height = 80, 24
+	return settle(t, m, m.Init())
+}
+
+func TestGatewayViewLoads(t *testing.T) {
+	g := &fakeGateway{
+		health: gw.Health{OK: true, StoreUnlocked: true},
+		who:    gw.Whoami{Principal: "operator", Kind: "human", Tier: "trusted"},
+		pending: []gw.Pending{{
+			ID: "ab12", PrincipalID: "t3-agent", EntryName: "OPENROUTER_KEY",
+			Method: "POST", Host: "openrouter.ai", Path: "/v1/chat",
+		}},
+	}
+	m := newTestGatewayModel(t, g)
+	model, cmd := m.Update(key("w"))
+	m = settle(t, model.(*Model), cmd)
+
+	if m.mode != modeGateway {
+		t.Fatalf("mode = %v, want gateway", m.mode)
+	}
+	view := m.View()
+	for _, want := range []string{"gateway", "operator", "trusted", "OPENROUTER_KEY", "openrouter.ai"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("gateway view missing %q:\n%s", want, view)
+		}
+	}
+	// esc returns to the store list
+	m = pump(t, m, key("esc"))
+	if m.mode != modeList {
+		t.Fatalf("after esc, mode = %v, want list", m.mode)
+	}
+}
+
+func TestGatewayApprove(t *testing.T) {
+	g := &fakeGateway{
+		health: gw.Health{OK: true},
+		who:    gw.Whoami{Principal: "operator", Tier: "trusted"},
+		pending: []gw.Pending{{
+			ID: "ab12", EntryName: "OPENROUTER_KEY",
+			Method: "POST", Host: "openrouter.ai", Path: "/v1/chat",
+		}},
+	}
+	m := newTestGatewayModel(t, g)
+	model, cmd := m.Update(key("w"))
+	m = settle(t, model.(*Model), cmd)
+
+	model, cmd = m.Update(key("a"))
+	m = settle(t, model.(*Model), cmd)
+	if m.mod == nil || m.mod.kind != modalApprove {
+		t.Fatal("expected approve modal")
+	}
+	model, cmd = m.Update(key("y"))
+	m = settle(t, model.(*Model), cmd)
+
+	if len(g.approved) != 1 || g.approved[0] != "ab12" {
+		t.Fatalf("approved = %v, want [ab12]", g.approved)
+	}
+	if len(m.pending) != 0 {
+		t.Fatalf("pending after approve = %d, want 0", len(m.pending))
+	}
+}
+
+func TestGatewayDeny(t *testing.T) {
+	g := &fakeGateway{
+		health:  gw.Health{OK: true},
+		who:     gw.Whoami{Principal: "operator", Tier: "trusted"},
+		pending: []gw.Pending{{ID: "cd34", EntryName: "DBURL", Method: "GET", Host: "db", Path: "/"}},
+	}
+	m := newTestGatewayModel(t, g)
+	model, cmd := m.Update(key("w"))
+	m = settle(t, model.(*Model), cmd)
+
+	model, cmd = m.Update(key("d"))
+	m = settle(t, model.(*Model), cmd)
+	if m.mod == nil || m.mod.kind != modalDeny {
+		t.Fatal("expected deny modal")
+	}
+	model, cmd = m.Update(key("y"))
+	m = settle(t, model.(*Model), cmd)
+
+	if len(g.denied) != 1 || g.denied[0] != "cd34" {
+		t.Fatalf("denied = %v, want [cd34]", g.denied)
+	}
+}
+
+func TestGatewayNoIdentity(t *testing.T) {
+	g := &fakeGateway{
+		health:  gw.Health{OK: true},
+		whoErr:  gw.ErrNoIdentity,
+		pendErr: gw.ErrNoIdentity,
+	}
+	m := newTestGatewayModel(t, g)
+	model, cmd := m.Update(key("w"))
+	m = settle(t, model.(*Model), cmd)
+
+	if m.mode != modeGateway {
+		t.Fatalf("mode = %v, want gateway", m.mode)
+	}
+	if !strings.Contains(m.View(), "none configured") {
+		t.Errorf("view should note the missing identity:\n%s", m.View())
 	}
 }

@@ -283,10 +283,6 @@ class GatewayDB:
             "SELECT name, updated_at, length(blob) AS size"
             " FROM envelopes ORDER BY name")
 
-    def drop_envelope(self, name: str) -> bool:
-        cur = self._exec("DELETE FROM envelopes WHERE name = ?", (name,))
-        return cur.rowcount > 0
-
     def clear_envelopes(self) -> int:
         cur = self._exec("DELETE FROM envelopes", ())
         return cur.rowcount
