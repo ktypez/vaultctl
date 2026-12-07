@@ -120,20 +120,40 @@ class VaultGatewayAddon:
         # fails the whole request (no partial substitution).
         decisions = {ph: self.gateway.authorize_use(principal, ph, host)
                      for ph in found}
-        denied = {ph: d for ph, d in decisions.items() if d["decision"] != "allow"}
+
+        denied = {ph: d for ph, d in decisions.items() if d["decision"] == "deny"}
         if denied:
             for d in denied.values():
-                self.gateway.db.audit(
-                    "deny" if d["decision"] == "deny" else "hold", d["reason"],
-                    principal=pid, entry=d["entry"], host=host, request_id=f.id)
+                self.gateway.db.audit("deny", d["reason"], principal=pid,
+                                      entry=d["entry"], host=host,
+                                      request_id=f.id)
             f.response = http.Response.make(
                 403, b"placeholder denied\n",
                 {"Content-Type": "text/plain; charset=utf-8"})
             return
 
+        held = {ph: d for ph, d in decisions.items() if d["decision"] == "hold"}
+        if held:
+            # Hold the request without blocking the proxy: open an approval for
+            # the human and tell the agent to retry. Nothing is forwarded.
+            ids = {}
+            for d in held.values():
+                entry = self.gateway.db.get_entry(d["entry"])
+                if entry is None:
+                    continue
+                pending = self.gateway.request_approval(
+                    principal, entry, f.request.method, host, f.request.path)
+                ids[d["entry"]] = pending["id"]
+            f.response = http.Response.make(
+                428, b"approval required\n",
+                {"Content-Type": "text/plain; charset=utf-8",
+                 "Retry-After": "2",
+                 "X-Vaultgw-Pending": ",".join(sorted(ids.values()))})
+            return
+
         values = {}
         for ph, d in decisions.items():
-            value, err = self.gateway.materialize(d["entry"])
+            value, err = self.gateway.materialize(d["entry"], request_id=f.id)
             if value is None:
                 self._deny(f, 502, f"materialize_failed:{err}", principal=pid,
                            entry=d["entry"], host=host)
@@ -149,6 +169,8 @@ class VaultGatewayAddon:
 
         for ph, d in decisions.items():
             self.gateway.db.consume_capability(ph)
+            if d.get("approval"):
+                self.gateway.db.consume_approval(pid, d["entry"])
             self.gateway.db.audit("allow", "substitute", principal=pid,
                                   entry=d["entry"], host=host, request_id=f.id)
 
@@ -170,9 +192,18 @@ def run_proxy(config: Optional[Config] = None,
     config = config or Config.from_env()
     gateway = gateway or Gateway(config)
 
+    # Keep the MITM CA under the gateway's own state dir (0600 key), not the
+    # per-user ~/.mitmproxy, so it is the same CA the operator distributes.
+    from .ca import ensure_ca
+    try:
+        ensure_ca(config.ca_dir)
+    except Exception as exc:  # mitmproxy missing or unwritable CA dir
+        raise SystemExit(f"vaultgw proxy: cannot prepare MITM CA: {exc}")
+
     async def main() -> None:
         opts = options.Options()
-        opts.update(listen_host=config.agent_host, listen_port=config.agent_port)
+        opts.update(listen_host=config.agent_host, listen_port=config.agent_port,
+                    confdir=config.ca_dir)
         master = DumpMaster(opts, with_termlog=False, with_dumper=False)
         master.addons.add(VaultGatewayAddon(gateway=gateway, config=config))
         loop = asyncio.get_running_loop()

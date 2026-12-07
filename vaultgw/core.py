@@ -62,10 +62,23 @@ class Gateway:
         return token
 
     def revoke(self, name: str) -> bool:
+        """Revoke an identity and purge everything it could still use."""
         ok = self.db.revoke_principal(name)
         if ok:
+            self.db.purge_principal(name)
             self.db.audit("allow", "revoke", principal=name)
         return ok
+
+    def revoke_capability(self, placeholder: str) -> bool:
+        cap = self.db.capability(placeholder)
+        ok = self.db.revoke_capability(placeholder)
+        self.db.audit("allow" if ok else "deny", "revoke_token",
+                      principal=(cap or {}).get("principal_id"),
+                      entry=(cap or {}).get("entry_name"))
+        return ok
+
+    def purge_expired(self) -> dict:
+        return self.db.purge_expired()
 
     # -- authentication ---------------------------------------------------- #
     def principal_by_token(self, token: Optional[str]) -> Optional[dict]:
@@ -94,8 +107,14 @@ class Gateway:
         }
 
     def mint(self, principal: dict, entry_name: str,
-             ttl: Optional[int] = None) -> tuple[int, dict]:
-        """Mint a capability placeholder for ``(principal, entry)``."""
+             ttl: Optional[int] = None,
+             uses: Optional[int] = None) -> tuple[int, dict]:
+        """Mint a capability placeholder for ``(principal, entry)``.
+
+        A ``needs_approval`` entry **is** mintable — the placeholder is inert
+        until the proxy obtains a human approval at use time (§7). Only the
+        tier gate applies here.
+        """
         entry = self.db.get_entry(entry_name)
         if not entry:
             self.db.audit("deny", "not_found", principal=principal["id"],
@@ -105,15 +124,10 @@ class Gateway:
             self.db.audit("deny", "tier", principal=principal["id"],
                           entry=entry_name, host=entry["host"])
             return 403, {"error": "insufficient tier"}
-        if entry["needs_approval"]:
-            # Approval flow lands in P3; until then it fails closed.
-            self.db.audit("deny", "needs_approval", principal=principal["id"],
-                          entry=entry_name, host=entry["host"])
-            return 403, {"error": "approval required"}
         placeholder = tokens.mint_token(tokens.CAPABILITY_PREFIX)
         expires_at = int(time.time()) + (ttl or self.config.token_ttl)
         self.db.add_capability(placeholder, entry_name, principal["id"],
-                               expires_at, None)
+                               expires_at, uses)
         self.db.audit("allow", "mint", principal=principal["id"],
                       entry=entry_name, host=entry["host"])
         return 200, {
@@ -121,6 +135,8 @@ class Gateway:
             "entry": entry_name,
             "host": entry["host"],
             "expires_at": expires_at,
+            "uses_left": uses,
+            "needs_approval": bool(entry["needs_approval"]),
         }
 
     # -- use-time authorization (proxy path) ------------------------------- #
@@ -156,19 +172,57 @@ class Gateway:
             return {"decision": "deny", "reason": "host_mismatch",
                     "entry": entry_name}
         if entry["needs_approval"]:
-            # Approval flow lands in P3; until then it fails closed.
+            approval = self.db.active_approval(principal["id"], entry_name)
+            if approval and approval["decision"] == "allow":
+                return {"decision": "allow", "reason": "approved",
+                        "entry": entry_name, "approval": approval["id"]}
+            if approval and approval["decision"] == "deny":
+                return {"decision": "deny", "reason": "approval_denied",
+                        "entry": entry_name}
+            # No decision yet: the caller holds the request (non-blocking) and
+            # asks a human; the agent retries once an allow exists.
             return {"decision": "hold", "reason": "needs_approval",
                     "entry": entry_name}
         return {"decision": "allow", "reason": "ok", "entry": entry_name}
 
-    def materialize(self, entry_name: str) -> tuple[Optional[str], Optional[str]]:
+    # -- approvals (held requests, §7) ------------------------------------- #
+    def request_approval(self, principal: dict, entry: dict, method: str,
+                         host: str, path: str) -> dict:
+        """Open (or reuse) a held request for a human to decide."""
+        pending = self.db.open_pending(
+            principal["id"], entry["name"], method, host, path,
+            self.config.approval_timeout)
+        self.db.audit("hold", "needs_approval", principal=principal["id"],
+                      entry=entry["name"], host=host)
+        return pending
+
+    def decide_approval(self, pending_id: str, decision: str) -> tuple[int, dict]:
+        """Record a human decision on a held request."""
+        row = self.db.pending(pending_id)
+        if not row:
+            return 404, {"error": "unknown approval"}
+        if not self.db.decide_pending(pending_id, decision):
+            return 409, {"error": "approval already decided or expired"}
+        self.db.audit(decision, f"approval_{decision}",
+                      principal=row["principal_id"], entry=row["entry_name"],
+                      host=row["host"])
+        return 200, {"id": pending_id, "decision": decision}
+
+    def pending_approvals(self) -> list:
+        return self.db.list_open_pending()
+
+    def materialize(self, entry_name: str,
+                    request_id: Optional[str] = None
+                    ) -> tuple[Optional[str], Optional[str]]:
         """Fetch the plaintext for ``entry_name``; returns ``(value, error)``.
 
-        The value is returned to the caller and must never be logged. A locked
-        or unreachable store yields ``(None, reason)`` — the caller fails closed.
+        ``request_id`` is forwarded to the store so its ``materialize`` audit
+        record correlates with the gateway's (§10). The value is returned to the
+        caller and must never be logged. A locked or unreachable store yields
+        ``(None, reason)`` — the caller fails closed.
         """
         try:
-            status, payload = self.store.materialize(entry_name)
+            status, payload = self.store.materialize(entry_name, request_id)
         except StoreError as exc:
             return None, f"store_unreachable: {exc}"
         if status == 200 and isinstance(payload.get("value"), str):

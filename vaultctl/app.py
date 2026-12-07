@@ -78,7 +78,22 @@ INTERNAL_TOKEN_FILE = os.environ.get(
 # Optional glob allow-list of entry names the gateway may materialize
 # (empty = all entries). Comma-separated, e.g. "OPENROUTER_*,NOUS_*".
 INTERNAL_SCOPE = [p for p in os.environ.get("VAULT_INTERNAL_SCOPE", "").split(",") if p.strip()]
+# Socket permissions. 0600 works when store and gateway share a uid; with the
+# P3 uid split, set mode 0660 and a group (name or numeric gid) the gateway is
+# in, e.g. VAULT_INTERNAL_SOCKET_MODE=660 VAULT_INTERNAL_SOCKET_GROUP=vaultgw.
+INTERNAL_SOCKET_MODE = int(os.environ.get("VAULT_INTERNAL_SOCKET_MODE", "600"), 8)
+INTERNAL_SOCKET_GROUP = os.environ.get("VAULT_INTERNAL_SOCKET_GROUP", "").strip()
+# The bearer-token file the gateway reads. Same treatment as the socket: 0600
+# for a shared uid, 0640 + a group for the P3 uid split.
+INTERNAL_TOKEN_MODE = int(os.environ.get("VAULT_INTERNAL_TOKEN_MODE", "600"), 8)
+# Service unlock (P3): a 0400 file holding the master password, read once at
+# start so the store can serve the gateway without a browser session. Under
+# systemd this is a LoadCredential file, e.g.
+# VAULT_UNLOCK_CREDENTIAL=$CREDENTIALS_DIRECTORY/master_password.
+UNLOCK_CREDENTIAL = os.environ.get("VAULT_UNLOCK_CREDENTIAL", "").strip()
 _internal_server = None
+# Key derived from the service credential, held only in RAM. Never logged.
+_service_key = None
 
 # Brand assets (generated via E2B + Pillow; see assets/). Embedded as
 # data URIs so the single-file app stays self-contained.
@@ -374,13 +389,61 @@ def audit(action: str, name: str, decision: str, reason: str, detail=None) -> No
 # ---------------------------------------------------------------------------
 # Internal surface (store side) — the gateway's only entry point
 # ---------------------------------------------------------------------------
-def live_key():
-    """Return the derived key from any live session, or None if locked.
+def try_service_unlock() -> bool:
+    """Unlock the store from a credential file, once, at start (P3).
 
-    Service mode: the vault stays unlocked while the gateway runs. There is no
-    per-request key here — the internal surface is not bound to a browser
-    session, only to the (filesystem + bearer-token) gateway boundary.
+    The file holds the master password and must be private (no group/other
+    bits) — under systemd it comes from ``LoadCredential=``. The password is
+    read, used to derive and verify the key, then dropped; only the derived key
+    stays in RAM. Any failure leaves the store **locked** (fail closed).
     """
+    global _service_key
+    path = UNLOCK_CREDENTIAL
+    if not path:
+        return False
+    try:
+        st = os.stat(path)
+    except OSError as exc:
+        app.logger.warning("service credential unavailable (%s); staying locked", exc)
+        audit("service_unlock", "*", "deny", "credential_unavailable")
+        return False
+    if st.st_mode & 0o077:
+        app.logger.warning("service credential %s is not private; refusing", path)
+        audit("service_unlock", "*", "deny", "credential_insecure")
+        return False
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            password = f.read().rstrip("\r\n")
+        vault = load_vault()
+        key = derive_key(password, bytes.fromhex(vault["salt"]),
+                         vault.get("iterations", ITERATIONS))
+        pt = decrypt(key, bytes.fromhex(vault["verifier"]["nonce"]),
+                     bytes.fromhex(vault["verifier"]["ct"]))
+        ok = hmac.compare_digest(pt, VERIFIER_PLAINTEXT)
+    except Exception:
+        ok = False
+    finally:
+        password = None
+    if not ok:
+        app.logger.warning("service credential did not unlock the vault")
+        audit("service_unlock", "*", "deny", "bad_password")
+        return False
+    _service_key = key
+    audit("service_unlock", "*", "allow", "ok")
+    return True
+
+
+def live_key():
+    """Return the derived key from a service unlock or any live session.
+
+    Service mode: a key derived from the start-up credential (P3) outlives
+    browser sessions, so the gateway keeps working without one. Failing that,
+    any live browser session provides the key. The internal surface is never
+    bound to a browser session, only to the (filesystem + bearer-token)
+    gateway boundary.
+    """
+    if _service_key is not None:
+        return _service_key
     with _sessions_lock:
         now = time.time()
         for s in _sessions.values():
@@ -421,6 +484,17 @@ def start_internal_api():
         from . import internal_api
     except ImportError:  # running as a script (python app.py)
         import internal_api
+    socket_gid = None
+    if INTERNAL_SOCKET_GROUP:
+        try:
+            if INTERNAL_SOCKET_GROUP.isdigit():
+                socket_gid = int(INTERNAL_SOCKET_GROUP)
+            else:
+                import grp
+                socket_gid = grp.getgrnam(INTERNAL_SOCKET_GROUP).gr_gid
+        except (KeyError, OSError):
+            app.logger.warning("unknown internal socket group %r; not chgrp-ing",
+                               INTERNAL_SOCKET_GROUP)
     _internal_server = internal_api.start(
         socket_path=INTERNAL_SOCKET,
         token_file=INTERNAL_TOKEN_FILE,
@@ -430,6 +504,10 @@ def start_internal_api():
         materialize_fn=_internal_materialize,
         unlocked_fn=lambda: live_key() is not None,
         audit_fn=audit,
+        socket_mode=INTERNAL_SOCKET_MODE,
+        socket_gid=socket_gid,
+        token_mode=INTERNAL_TOKEN_MODE,
+        token_gid=socket_gid,
     )
     app.logger.info("internal gateway surface on %s", INTERNAL_SOCKET)
     return _internal_server
@@ -761,6 +839,11 @@ except OSError:
 
 if __name__ == "__main__":
     print(f"vaultctl on http://{HOST}:{PORT}  (vault: {VAULT_PATH})")
+    if UNLOCK_CREDENTIAL:
+        if try_service_unlock():
+            print("store unlocked from service credential")
+        else:
+            print("service credential did not unlock the store; staying locked")
     if INTERNAL_ENABLED:
         start_internal_api()
     app.run(host=HOST, port=PORT, debug=False, threaded=True)

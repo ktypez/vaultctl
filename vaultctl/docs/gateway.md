@@ -290,10 +290,21 @@ gateway must not be an open proxy.
 
 ### Approval
 
-If `entry.needs_approval`, the gateway **holds** the request (up to a bounded
-timeout, e.g. 180 s), records a `pending` row, and surfaces it to the human.
-On approval the request proceeds; on deny or timeout it is dropped. Reads and
-idempotent calls should not require approval — only mutating/dangerous ones.
+If `entry.needs_approval`, the gateway **holds** the request: it records a
+`pending` row and answers the proxy request with **`428 approval required`**
+(and `X-Vaultgw-Pending: <id>`), forwarding nothing. The agent retries after a
+short delay; once a human **approves** the id the retry succeeds. `deny` (or the
+`VAULTGW_APPROVAL_TIMEOUT` elapsing) drops the request. An **allow is
+single-shot** — it authorizes exactly one use and is then consumed, so the next
+request holds again. A **deny stays in effect for its TTL**, so an agent cannot
+spin on retries hoping to wear the operator down. Reads and idempotent calls
+should not require approval — only mutating/dangerous ones.
+
+The hold is **non-blocking** (no proxy thread is parked on a human), which keeps
+one unanswered approval from stalling every other request. Decisions come from
+the human CLI first (`vaultgw pending` / `approve` / `deny`) or the loopback
+admin server (`GET /pending`, `POST /approve`, `POST /deny`), which **require a
+`trusted`-tier identity** — an agent token is refused with `403`.
 
 ---
 
@@ -361,9 +372,23 @@ to a principal — which the current single-stream log cannot.
   TLS interception, streaming and HTTP/2 correctly — and implement policy +
   substitution as a small **addon**. This keeps bespoke, security-critical code
   to a minimum.
-- The MITM **CA private key** is a gateway secret (0600). Distribute the CA
-  **into each agent's sandbox trust store only** — never into the host-wide
-  trust store.
+- The MITM **CA private key** is a gateway secret (0600, inside a 0700 dir). The
+  CA is created on first proxy start under `VAULTGW_CA_DIR` and mitmproxy is
+  pointed at it (`confdir`), so there is exactly one CA per gateway — not the
+  per-user `~/.mitmproxy` default.
+- Distribute **only the public certificate** into each agent's sandbox trust
+  store — never the key, never the host-wide trust store:
+
+  ```sh
+  python -m vaultgw ca --export /tmp/vaultgw-ca.pem   # public cert only
+  # inside the sandbox only:
+  cp /tmp/vaultgw-ca.pem /usr/local/share/ca-certificates/vaultgw.crt
+  update-ca-certificates
+  ```
+
+  OpenSSL-based clients (`curl`, most SDKs) can instead point at the file with
+  `SSL_CERT_FILE=/path/vaultgw-ca.pem` (or `REQUESTS_CA_BUNDLE` for Python
+  `requests`), which is often easier to scope per process than a system store.
 - Refuse CONNECT to any host not bound to an entry (open-proxy protection).
 
 ---
@@ -412,7 +437,7 @@ to a principal — which the current single-stream log cannot.
 P0 → P2 can run in one uid first (process split only) and gain the uid split in
 P3 without changing interfaces.
 
-**Status:** P0 + P1 + P2 landed.
+**Status:** P0 + P1 + P2 + P3 landed.
 
 - **P0** — `vaultctl/internal_api.py` (+ wiring in `app.py`,
   `tests/test_internal_api.py`, `VAULT_INTERNAL=1` in the unit).
@@ -440,8 +465,32 @@ P3 without changing interfaces.
     `mitmdump` against a real store socket and a throwaway upstream
     (skipped where mitmproxy is not installed).
 
-P3 next — uid split, per-sandbox CA, the approval flow, TTL/revocation and
-audit correlation.
+- **P3** — uid split, per-sandbox CA, approvals, TTL/revocation and audit
+  correlation.
+  - **Approval flow:** a `needs_approval` entry mints an inert placeholder; at
+    use time the proxy opens a `pending` row and answers **`428`** (non-blocking
+    hold, `X-Vaultgw-Pending`). An allow is single-shot and consumed; a deny
+    sticks for its TTL. Decisions via `vaultgw pending|approve|deny` or the
+    loopback admin routes, which require a **`trusted`** identity (an agent gets
+    `403`). `tests/test_gateway_p3.py`, and the live proxy path in
+    `tests/test_gateway_proxy.py`.
+  - **TTL / revocation:** `mint --uses N` caps a placeholder; `revoke-token`
+    drops one; `revoke <principal>` now also purges its Capabilities and pending
+    approvals; `purge` clears expired rows.
+  - **Audit correlation:** the proxy passes the mitmproxy flow id as
+    `request_id` through `Gateway.materialize` → `/internal/materialize` → the
+    store audit `detail.request_id`, so the gateway's `substitute` row and the
+    store's `materialize` row join on it (§10). No value is ever recorded.
+  - **Per-sandbox CA:** `vaultgw/ca.py` creates one CA under `VAULTGW_CA_DIR`
+    (dir 0700, key 0600) and points mitmproxy's `confdir` at it.
+    `vaultgw ca --export` writes **only the public cert** for a sandbox trust
+    store (§11).
+  - **uid split:** `vaultctl/systemd/` gains `vaultgw.service` (proxy) and
+    `vaultgw-serve.service` (control) running as a dedicated `vaultgw` user, and
+    `vaultctl.service` shares `/run/vaultctl/internal.sock` (0660) and the token
+    (0640) with the `vaultgw` group. Store **service unlock** reads the master
+    password once from a `LoadCredential=` file (`VAULT_UNLOCK_CREDENTIAL`) and
+    keeps only the derived key in RAM — the P0 session-borrow gap is closed.
 
 ---
 
@@ -455,14 +504,19 @@ Store (new):
 | `VAULT_INTERNAL_SOCKET` | `$VAULT_DATA_DIR/internal.sock` | unix socket path |
 | `VAULT_INTERNAL_TOKEN_FILE` | `$VAULT_DATA_DIR/internal.token` | gateway↔store bearer (created `0600`) |
 | `VAULT_INTERNAL_SCOPE` | *(none)* | glob allow-list of entries the gateway may materialize, e.g. `OPENROUTER_*,NOUS_*` (empty = all) |
+| `VAULT_INTERNAL_SOCKET_MODE` | `600` | socket mode; `660` for the uid split |
+| `VAULT_INTERNAL_TOKEN_MODE` | `600` | bearer-token file mode; `640` for the uid split |
+| `VAULT_INTERNAL_SOCKET_GROUP` | *(none)* | group (name or gid) to chgrp the socket + token to, e.g. `vaultgw` |
+| `VAULT_UNLOCK_CREDENTIAL` | *(none)* | 0400 file with the master password, read once at start (systemd `LoadCredential=`) |
 
-Service mode note: the internal surface borrows the key from a live session, so
-the store must be **unlocked** for materialization to work (locked → `423`).
-Browser sessions expire after `VAULT_SESSION_TTL` (30 min by default) and the
-internal surface never refreshes them. A service deployment therefore wants a
-long TTL now, and a proper **service unlock** (master password read once from a
-systemd `LoadCredential=` file at start) in P3. Until then the honest options are
-a long TTL or unlocking the store by hand after each restart.
+Service mode note: the internal surface needs the store **unlocked**. In a
+service deployment, set `VAULT_UNLOCK_CREDENTIAL` (from a systemd
+`LoadCredential=` file) so the store unlocks itself at start and holds only the
+derived key in RAM — no browser session, no expiring key. The password file must
+not be group/world-readable (the store refuses a credential with any `0o077`
+bits and stays locked), and the password is dropped after derivation. Without it
+the store falls back to borrowing a live browser session (and is `423` when
+locked), as before.
 
 Gateway (new, `VAULTGW_*`):
 
@@ -485,7 +539,7 @@ Gateway (new, `VAULTGW_*`):
 non-loopback address; without it the gateway refuses to start. There is no
 override for the enrollment guard: a TTY and an unlocked store are required.
 
-### Running the gateway (P2, single uid)
+### Running the gateway (single uid)
 
 ```sh
 # once: create state; enroll a principal (TTY + store unlocked), print its token
@@ -513,9 +567,68 @@ Do **not** run the proxy with mitmproxy's flow saving (`-w`) or the interactive
 console: the flow in memory holds the real value after substitution. The
 headless `vaultgw proxy` keeps it off disk and out of logs.
 
+### uid split deployment (P3)
+
+The store and gateway can run as different uids so a compromise of the gateway
+does not hand over the master key:
+
+1. **Create the gateway user/group and state dir.**
+
+   ```sh
+   sudo groupadd --system vaultgw
+   sudo useradd --system --gid vaultgw --home-dir /var/lib/vaultgw \
+        --shell /usr/sbin/nologin vaultgw
+   sudo install -d -o vaultgw -g vaultgw -m 0700 /var/lib/vaultgw
+   sudo usermod -aG vaultgw "$USER"     # operator CLI shares the gateway DB
+   ```
+
+2. **Install the two gateway units** (`vaultctl/systemd/vaultgw.service`,
+   `vaultgw-serve.service`) and enable them. They run as `vaultgw` with
+   `ProtectSystem=strict`, writing only `/var/lib/vaultgw`.
+
+3. **Wire the store unit** (`vaultctl/systemd/vaultctl.service`): it already
+   exposes the socket/token under `/run/vaultctl` with `0660`/`0640` group
+   `vaultgw`. To close the session-borrow gap, create the credential file and
+   uncomment the two `LoadCredential=` / `VAULT_UNLOCK_CREDENTIAL` lines:
+
+   ```sh
+   sudo install -d -m 0700 /etc/vaultctl
+   sudo install -m 0400 /dev/stdin /etc/vaultctl/master_password   # paste, Enter, ^D
+   ```
+
+4. **Initialise the gateway as its own user**, then enroll from a human TTY:
+
+   ```sh
+   sudo -u vaultgw python -m vaultgw init
+   sudo -u vaultgw python -m vaultgw sync
+   sudo -u vaultgw python -m vaultgw enroll t3-agent --tier agent
+   ```
+
+5. **Approve held requests** (the operator, in group `vaultgw`):
+
+   ```sh
+   python -m vaultgw pending            # list ids awaiting a decision
+   python -m vaultgw approve <id>       # one use
+   python -m vaultgw deny <id>
+   ```
+
+`DynamicUser=` was considered for the gateway but a fixed `vaultgw` user is used
+instead: the gateway owns persistent state (SQLite DB, HMAC pepper, MITM CA) that
+must keep a stable owner across restarts and be shared with the operator CLI and
+both gateway processes. `DynamicUser=` would hand the state a new uid on each
+start and split it between the proxy and admin units. The store keeps its
+existing fixed user; the important split (`vaultgw` ≠ store user, master key
+never in the gateway) is preserved either way.
+
 ---
 
 ## 16. Testing
+
+Run the suite with `python -m unittest discover -s tests`. The proxy and CA
+tests need `mitmproxy` (`pip install mitmproxy`) and are skipped without it; the
+rest run everywhere. P3 adds `tests/test_gateway_p3.py` (approvals, TTL/revoke,
+audit correlation, trusted-only routes) and `tests/test_gateway_ca.py`, plus the
+live approval path in `tests/test_gateway_proxy.py`.
 
 - **Unit:** token hashing/rotation, tier comparison, host matching, placeholder
   binding, approval timeout, revocation.

@@ -9,8 +9,12 @@ handles identity and capability minting:
 | `GET /health` | none | `{ok, store_unlocked}` |
 | `GET /whoami` | identity token | `{principal, kind, tier}` |
 | `POST /mint {entry}` | identity token | `{placeholder, entry, host, expires_at}` |
+| `GET /pending` | **trusted** identity | open held requests awaiting approval |
+| `POST /approve {id}` | **trusted** identity | approve a held request |
+| `POST /deny {id}` | **trusted** identity | deny a held request |
 
-Fail-closed: anything unrecognised is denied.
+Fail-closed: anything unrecognised is denied. The approval routes require a
+`trusted`-tier principal, i.e. the human operator — never an agent.
 """
 from __future__ import annotations
 
@@ -49,6 +53,17 @@ class _Handler(BaseHTTPRequestHandler):
     def _identity(self) -> Optional[dict]:
         return self.gateway.authenticate(self.headers.get("Authorization"))
 
+    def _require_trusted(self) -> Optional[dict]:
+        """Return a trusted principal, or reply 403 and return ``None``."""
+        principal = self._identity()
+        if not principal:
+            self._reply(401, {"error": "unauthorized"})
+            return None
+        if principal.get("tier") != "trusted":
+            self._reply(403, {"error": "trusted identity required"})
+            return None
+        return principal
+
     def _body(self) -> dict:
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -79,25 +94,41 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             self._reply(200, self.gateway.whoami(principal))
             return
+        if self.path == "/pending":
+            if not self._require_trusted():
+                return
+            self._reply(200, {"pending": self.gateway.pending_approvals()})
+            return
         self._reply(404, {"error": "not found"})
 
     def do_POST(self):
         # Always drain the body first: replying without reading it would leave
         # bytes in the keep-alive stream and corrupt the next request.
         data = self._body()
-        if self.path != "/mint":
-            self._reply(404, {"error": "not found"})
+        if self.path == "/mint":
+            principal = self._identity()
+            if not principal:
+                self._reply(401, {"error": "unauthorized"})
+                return
+            entry = data.get("entry", "")
+            if not isinstance(entry, str) or not entry:
+                self._reply(400, {"error": "entry is required"})
+                return
+            status, payload = self.gateway.mint(principal, entry)
+            self._reply(status, payload)
             return
-        principal = self._identity()
-        if not principal:
-            self._reply(401, {"error": "unauthorized"})
+        if self.path in ("/approve", "/deny"):
+            if not self._require_trusted():
+                return
+            pending_id = data.get("id", "")
+            if not isinstance(pending_id, str) or not pending_id:
+                self._reply(400, {"error": "id is required"})
+                return
+            decision = "allow" if self.path == "/approve" else "deny"
+            status, payload = self.gateway.decide_approval(pending_id, decision)
+            self._reply(status, payload)
             return
-        entry = data.get("entry", "")
-        if not isinstance(entry, str) or not entry:
-            self._reply(400, {"error": "entry is required"})
-            return
-        status, payload = self.gateway.mint(principal, entry)
-        self._reply(status, payload)
+        self._reply(404, {"error": "not found"})
 
 
 class _Server(ThreadingHTTPServer):

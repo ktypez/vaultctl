@@ -11,10 +11,15 @@ Routes (all GET):
 
     /internal/health             -> {ok, unlocked}
     /internal/entries            -> metadata only (never values)
-    /internal/materialize?entry= -> {name, value}   (only while unlocked)
+    /internal/materialize?entry=&request_id= -> {name, value}   (only while unlocked)
 
 The store injects its behaviour as callables, so this module stays decoupled
 from ``app.py`` and is trivially testable.
+
+The socket is created ``0600`` by default. When store and gateway run as
+different uids (P3), ``start`` also accepts ``socket_mode``/``socket_gid`` so the
+socket can be shared with the gateway's group (e.g. ``0660`` group
+``vaultgw``) while the directory stays traversable but not writable.
 """
 from __future__ import annotations
 
@@ -31,18 +36,34 @@ from http.server import BaseHTTPRequestHandler
 __all__ = ["ensure_token", "entry_allowed", "start"]
 
 
-def ensure_token(path: str) -> str:
-    """Return the internal bearer token, creating a 0600 file if missing."""
+def ensure_token(path: str, mode: int = 0o600, gid=None) -> str:
+    """Return the internal bearer token, creating a ``mode`` file if missing.
+
+    The file holds a single shared secret for the store↔gateway boundary, so it
+    is ``0600`` by default. When the two run as different uids (P3) pass a
+    ``mode`` of ``0640`` and the gateway's ``gid`` so only its group can read it.
+    """
     try:
         with open(path, "r", encoding="utf-8") as f:
             token = f.read().strip()
         if token:
+            try:
+                os.chmod(path, mode)
+                if gid is not None:
+                    os.chown(path, -1, int(gid))
+            except OSError:
+                pass
             return token
     except OSError:
         pass
     token = secrets.token_urlsafe(32)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    os.fchmod(fd, 0o600)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        os.fchmod(fd, mode)
+        if gid is not None:
+            os.fchown(fd, -1, int(gid))
+    except OSError:
+        pass
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(token + "\n")
     return token
@@ -90,10 +111,14 @@ class _Ctx:
     def materialize(self, name):
         return self._materialize(name)
 
-    def audit(self, action, name, decision, reason):
+    def audit(self, action, name, decision, reason, request_id=None):
+        detail = {"consumer": self.consumer, "via": "internal"}
+        if request_id:
+            # Correlates the store's materialize event with the gateway audit
+            # row for the same request (§10). Never a value.
+            detail["request_id"] = request_id
         try:
-            self._audit(action, name, decision, reason,
-                        {"consumer": self.consumer, "via": "internal"})
+            self._audit(action, name, decision, reason, detail)
         except Exception:
             pass
 
@@ -127,25 +152,28 @@ class _Handler(BaseHTTPRequestHandler):
         elif parsed.path == "/internal/entries":
             self._reply(200, self.server.ctx.entries())
         elif parsed.path == "/internal/materialize":
-            name = urllib.parse.parse_qs(parsed.query).get("entry", [""])[0]
-            self._materialize(name)
+            query = urllib.parse.parse_qs(parsed.query)
+            name = query.get("entry", [""])[0]
+            request_id = query.get("request_id", [""])[0] or None
+            self._materialize(name, request_id)
         else:
             self._reply(404, {"error": "not found"})
 
-    def _materialize(self, name):
+    def _materialize(self, name, request_id=None):
         ctx = self.server.ctx
         if not name:
-            ctx.audit("materialize", "", "deny", "bad_request")
+            ctx.audit("materialize", "", "deny", "bad_request", request_id)
             self._reply(400, {"error": "entry is required"})
             return
         if not ctx.allowed(name):
-            ctx.audit("materialize", name, "deny", "out_of_scope")
+            ctx.audit("materialize", name, "deny", "out_of_scope", request_id)
             self._reply(403, {"error": "out of scope"})
             return
         status, payload = ctx.materialize(name)
         reason = {200: "ok", 423: "locked", 404: "not_found",
                   500: "decrypt_failed"}.get(status, "error")
-        ctx.audit("materialize", name, "allow" if status == 200 else "deny", reason)
+        ctx.audit("materialize", name, "allow" if status == 200 else "deny",
+                  reason, request_id)
         self._reply(status, payload)
 
 
@@ -159,13 +187,18 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
 
 def start(*, socket_path, token_file, consumer, allow,
-          entries_fn, materialize_fn, unlocked_fn, audit_fn):
+          entries_fn, materialize_fn, unlocked_fn, audit_fn,
+          socket_mode=0o600, socket_gid=None,
+          token_mode=0o600, token_gid=None):
     """Bind the internal surface and serve it on a daemon thread.
 
     Returns the server (``.shutdown()`` to stop it). The socket is created
-    0600 inside a 0700 directory so only the gateway's uid can open it.
+    0600 inside a 0700 directory so only the gateway's uid can open it. When
+    store and gateway run as different uids, pass ``socket_mode=0o660`` and the
+    gateway group's ``socket_gid`` so both can use it. The bearer-token file
+    takes the same treatment via ``token_mode``/``token_gid``.
     """
-    token = ensure_token(token_file)
+    token = ensure_token(token_file, mode=token_mode, gid=token_gid)
     ctx = _Ctx(
         token=token, consumer=consumer, allow=allow,
         entries_fn=entries_fn, materialize_fn=materialize_fn,
@@ -180,7 +213,9 @@ def start(*, socket_path, token_file, consumer, allow,
         pass
     server = _Server(socket_path, ctx)
     try:
-        os.chmod(socket_path, 0o600)
+        if socket_gid is not None:
+            os.chown(socket_path, -1, int(socket_gid))
+        os.chmod(socket_path, socket_mode)
     except OSError:
         pass
     threading.Thread(target=server.serve_forever, daemon=True,
