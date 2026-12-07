@@ -639,11 +639,13 @@ Store (new):
 Service mode note: the internal surface needs the store **unlocked**. In a
 service deployment, set `VAULT_UNLOCK_CREDENTIAL` (from a systemd
 `LoadCredential=` file) so the store unlocks itself at start and holds only the
-derived key in RAM — no browser session, no expiring key. The password file must
-not be group/world-readable (the store refuses a credential with any `0o077`
-bits and stays locked), and the password is dropped after derivation. Without it
-the store falls back to borrowing a live browser session (and is `423` when
-locked), as before.
+derived key in RAM — no browser session, no expiring key. The password **source**
+file must be private (mode `0400`); systemd delivers the runtime copy to the
+service inside a private tmpfs, so the store accepts a group-read bit only for a
+file in `$CREDENTIALS_DIRECTORY` and refuses anything world-readable or
+group-writable, staying locked instead. The password is dropped after
+derivation. Without `VAULT_UNLOCK_CREDENTIAL` the store falls back to borrowing
+a live browser session (and is `423` when locked), as before.
 
 Gateway (new, `VAULTGW_*`):
 
@@ -667,6 +669,10 @@ Gateway (new, `VAULTGW_*`):
 `VAULTGW_ALLOW_PUBLIC=1` is the only way to bind the control server to a
 non-loopback address; without it the gateway refuses to start. There is no
 override for the enrollment guard: a TTY and an unlocked store are required.
+
+`install.sh` writes these settings to `/etc/vaultctl/gateway.env`, which both
+gateway units load via `EnvironmentFile=` and the `vaultgw-run` helper sources,
+so the services and an operator CLI share one configuration.
 
 ### Running the gateway (single uid)
 
@@ -711,37 +717,63 @@ does not hand over the master key:
    sudo useradd --system --gid vaultgw --home-dir /var/lib/vaultgw \
         --shell /usr/sbin/nologin vaultgw
    sudo install -d -o vaultgw -g vaultgw -m 0700 /var/lib/vaultgw
-   sudo usermod -aG vaultgw "$USER"     # operator CLI shares the gateway DB
+   # The store chgrp's its socket/token to `vaultgw`, so its user must be a
+   # member of the group.
+   sudo usermod -aG vaultgw "$USER"
+   ```
+
+   `deploy.sh` ships the `vaultgw` package into the service root, so the
+   gateway also needs to *read* its own code and the venv there. Grant traverse
+   + read via an ACL (a default ACL so later deploys inherit it); `data/` stays
+   `0700` and is never exposed:
+
+   ```sh
+   SVC="$HOME/.local/share/vaultctl"
+   sudo setfacl -m u:vaultgw:rx "$HOME" "$HOME/.local" "$HOME/.local/share" "$SVC"
+   sudo setfacl -m  d:u:vaultgw:rx "$SVC"
+   sudo setfacl -R -m u:vaultgw:rX "$SVC/venv" "$SVC/vaultgw"
    ```
 
 2. **Install the two gateway units** (`vaultctl/systemd/vaultgw.service`,
    `vaultgw-serve.service`) and enable them. They run as `vaultgw` with
-   `ProtectSystem=strict`, writing only `/var/lib/vaultgw`.
+   `ProtectSystem=strict`, writing only `/var/lib/vaultgw`, and start with
+   `WorkingDirectory=<service root>` (which holds the `vaultgw` package).
+   `deploy.sh` → `install.sh` does this automatically once the `vaultgw` user
+   exists.
 
 3. **Wire the store unit** (`vaultctl/systemd/vaultctl.service`): it already
    exposes the socket/token under `/run/vaultctl` with `0660`/`0640` group
-   `vaultgw`. To close the session-borrow gap, create the credential file and
-   uncomment the two `LoadCredential=` / `VAULT_UNLOCK_CREDENTIAL` lines:
+   `vaultgw`, and reads the master password once at start via
+   `LoadCredential=`. Provision the source file (mode `0400`, root-owned;
+   systemd delivers the runtime copy privately to the service):
 
    ```sh
    sudo install -d -m 0700 /etc/vaultctl
    sudo install -m 0400 /dev/stdin /etc/vaultctl/master_password   # paste, Enter, ^D
    ```
 
-4. **Initialise the gateway as its own user**, then enroll from a human TTY:
+   `install.sh` also writes `/etc/vaultctl/gateway.env` (the shared gateway
+   environment used by both units and by `vaultgw-run`).
+
+4. **Initialise the gateway as its own user**, then enroll from a human TTY.
+   `vaultgw-run` runs the CLI with the unit's environment; enrollment is the
+   root of trust and refuses a non-interactive caller, so run it (and only it)
+   from your own terminal:
 
    ```sh
-   sudo -u vaultgw python -m vaultgw init
-   sudo -u vaultgw python -m vaultgw sync
-   sudo -u vaultgw python -m vaultgw enroll t3-agent --tier agent
+   SVC="$HOME/.local/share/vaultctl"
+   sudo -u vaultgw -H "$SVC/vaultgw-run" init
+   sudo -u vaultgw -H "$SVC/vaultgw-run" sync
+   sudo -u vaultgw -H "$SVC/vaultgw-run" enroll t3-agent --tier agent
    ```
 
-5. **Approve held requests** (the operator, in group `vaultgw`):
+5. **Approve held requests** (the operator, over loopback — the Go CLI talks to
+   the admin server, so no gateway paths are needed):
 
    ```sh
-   python -m vaultgw pending            # list ids awaiting a decision
-   python -m vaultgw approve <id>       # one use
-   python -m vaultgw deny <id>
+   vaultctl pending            # list ids awaiting a decision
+   vaultctl approve <id>       # one use
+   vaultctl deny <id>
    ```
 
 `DynamicUser=` was considered for the gateway but a fixed `vaultgw` user is used

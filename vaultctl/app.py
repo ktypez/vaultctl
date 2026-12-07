@@ -388,13 +388,32 @@ def audit(action: str, name: str, decision: str, reason: str, detail=None) -> No
 # ---------------------------------------------------------------------------
 # Internal surface (store side) — the gateway's only entry point
 # ---------------------------------------------------------------------------
+def _credential_is_private(path: str, st) -> bool:
+    """Whether a credential file is safe to read for service unlock (P3).
+
+    A credential must never be world-readable/-writable, nor writable by its
+    group. systemd's ``LoadCredential=`` delivers the file at mode ``0440``
+    inside a private ``0700`` tmpfs, with an ACL granting *only* the service
+    user read access — the group-read bit there is systemd's, not a leak, so we
+    accept it when the file lives in ``$CREDENTIALS_DIRECTORY`` and is otherwise
+    gated by the directory. Anywhere else we require owner-only access.
+    """
+    if st.st_mode & (0o007 | 0o020):
+        return False
+    cred_dir = os.environ.get("CREDENTIALS_DIRECTORY", "")
+    if cred_dir and os.path.dirname(os.path.abspath(path)) == os.path.abspath(cred_dir):
+        return True
+    return not (st.st_mode & 0o077)
+
+
 def try_service_unlock() -> bool:
     """Unlock the store from a credential file, once, at start (P3).
 
-    The file holds the master password and must be private (no group/other
-    bits) — under systemd it comes from ``LoadCredential=``. The password is
-    read, used to derive and verify the key, then dropped; only the derived key
-    stays in RAM. Any failure leaves the store **locked** (fail closed).
+    The file holds the master password and must be private (see
+    ``_credential_is_private``) — normally it is systemd's ``LoadCredential=``.
+    The password is read, used to derive and verify the key, then dropped; only
+    the derived key stays in RAM. Any failure leaves the store **locked** (fail
+    closed).
     """
     global _service_key
     path = UNLOCK_CREDENTIAL
@@ -406,7 +425,7 @@ def try_service_unlock() -> bool:
         app.logger.warning("service credential unavailable (%s); staying locked", exc)
         audit("service_unlock", "*", "deny", "credential_unavailable")
         return False
-    if st.st_mode & 0o077:
+    if not _credential_is_private(path, st):
         app.logger.warning("service credential %s is not private; refusing", path)
         audit("service_unlock", "*", "deny", "credential_insecure")
         return False

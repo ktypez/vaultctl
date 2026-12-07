@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Run the vaultgw CLI as the gateway user, with the same environment as the
+# systemd units. The one-time setup and enrollment steps use this so the CLI
+# never has to repeat the VAULTGW_* paths by hand.
+#
+#   sudo -u vaultgw -H <service-root>/vaultgw-run status
+#   sudo -u vaultgw -H <service-root>/vaultgw-run enroll <name> --tier agent
+#
+# `enroll` writes the root of trust, so it also requires a real TTY (the guard
+# is in vaultgw/cli.py); run it from your own terminal.
+set -euo pipefail
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ENV_FILE="${VAULTGW_ENV_FILE:-/etc/vaultctl/gateway.env}"
+if [ -r "$ENV_FILE" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "$ENV_FILE"
+  set +a
+fi
+cd "$SELF"
+export PYTHONPATH="$SELF${PYTHONPATH:+:$PYTHONPATH}"
+exec "${VAULTGW_PYTHON:-$SELF/venv/bin/python}" -m vaultgw "$@"

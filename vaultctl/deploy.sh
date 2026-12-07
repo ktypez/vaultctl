@@ -4,7 +4,8 @@
 # Data lives in $VAULTCTL_SERVICE_ROOT/data and is never touched by this script.
 set -euo pipefail
 
-SRC="$(cd "$(dirname "$0")" && pwd)"
+SRC="$(cd "$(dirname "$0")" && pwd)"                 # .../vaultctl
+REPO="$(cd "$SRC/.." && pwd)"                        # repo root (holds vaultgw/)
 DST="${VAULTCTL_SERVICE_ROOT:-$HOME/.local/share/vaultctl}"
 
 mkdir -p "$DST"
@@ -16,6 +17,18 @@ rsync -a --delete \
   --exclude 'venv' \
   --exclude 'cli/vaultctl' \
   "$SRC/" "$DST/"
+
+# `rsync -a` mirrors the source directory mode, and a mode change resets the
+# POSIX ACL mask. Keep the service root group-traversable so supplementary
+# readers (the gateway user) can still reach their code after a deploy.
+chmod g+rx "$DST" 2>/dev/null || true
+
+# The gateway is a sibling package at the repo root; ship it into the service
+# root so `python -m vaultgw` (the systemd units' ExecStart) resolves.
+if [ -d "$REPO/vaultgw" ]; then
+  rsync -a --delete --exclude '__pycache__' "$REPO/vaultgw/" "$DST/vaultgw/"
+  echo "deployed gateway: $REPO/vaultgw -> $DST/vaultgw"
+fi
 
 mkdir -p "$DST/data/logs"
 echo "deployed: $SRC -> $DST"
