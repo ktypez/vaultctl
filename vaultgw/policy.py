@@ -9,15 +9,8 @@ from __future__ import annotations
 
 TIER_ORDER = ("none", "service", "agent", "trusted")
 
-__all__ = ["TIER_ORDER", "tier_rank", "tier_allows", "valid_tier",
+__all__ = ["TIER_ORDER", "tier_allows", "valid_tier",
            "normalize_host", "host_allowed"]
-
-
-def tier_rank(tier) -> int:
-    try:
-        return TIER_ORDER.index(tier)
-    except ValueError:
-        return -1
 
 
 def valid_tier(tier) -> bool:

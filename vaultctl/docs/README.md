@@ -1,8 +1,14 @@
 # vaultctl documentation
 
-- [API reference](api.md) — HTTP endpoints, auth, CSRF, error codes
-- [CLI reference](vaultctl.md) — `vaultctl` commands and examples
-- [Security & threat model](security.md) — what vaultctl protects against, and what it doesn't
-- [Deployment](deployment.md) — source vs. service root, systemd, backups
-- [Backups](backup.md) — weekly encrypted offsite snapshots: install, operate, restore
-- [Credentials gateway](gateway.md) — *draft*: split-role store + agent-facing mediator, scoped capability tokens, host-pinned proxy
+Start with the [repository README](../README.md) for the quick tour. The
+reference docs:
+
+| Doc | Audience | What it covers |
+| --- | --- | --- |
+| [for-agents.md](for-agents.md) | agents | machine contracts, the gateway proxy, safe consumption, exit codes |
+| [vaultctl.md](vaultctl.md) | humans | the `vaultctl` CLI and TUI |
+| [api.md](api.md) | integrators | HTTP endpoints, auth, CSRF, errors, the internal surface |
+| [security.md](security.md) | humans | what vaultctl protects against — and what it doesn't |
+| [deployment.md](deployment.md) | operators | source vs. service root, systemd, the gateway uid split |
+| [backup.md](backup.md) | operators | weekly encrypted offsite snapshots: install, operate, restore |
+| [gateway.md](gateway.md) | contributors | internal design spec of the split-role credentials gateway |

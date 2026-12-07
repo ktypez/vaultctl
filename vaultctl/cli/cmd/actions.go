@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -243,9 +242,8 @@ var auditCmd = &cobra.Command{
 		}
 		if !pretty() {
 			// Legacy contract: one JSON record per line.
-			enc := json.NewEncoder(os.Stdout)
 			for _, r := range recs {
-				if err := enc.Encode(r); err != nil {
+				if err := writeJSON(r); err != nil {
 					return err
 				}
 			}

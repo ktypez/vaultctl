@@ -108,6 +108,9 @@ func (c *Client) RequireIdentity() error {
 	return nil
 }
 
+// URL is the admin base URL, for display (e.g. the dashboard header).
+func (c *Client) URL() string { return c.Base }
+
 // do performs one request; auth adds (and requires) the bearer identity.
 func (c *Client) do(method, path string, body any, auth bool) (int, []byte, error) {
 	if auth {

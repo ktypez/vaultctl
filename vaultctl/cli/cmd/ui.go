@@ -16,8 +16,10 @@ var uiCheck bool
 var uiCmd = &cobra.Command{
 	Use:   "ui",
 	Short: "Open the interactive terminal dashboard",
-	Long:  "Open the interactive terminal dashboard: search, copy, add, edit,\nrename and delete entries, plus an audit view.",
-	Args:  cobra.NoArgs,
+	Long: "Open the interactive terminal dashboard: search, copy, add, edit,\n" +
+		"rename and delete entries, an audit view, and a gateway view for\n" +
+		"health and pending approvals (press w).",
+	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if err := ensureSession(); err != nil {
 			return err
@@ -34,7 +36,7 @@ var uiCmd = &cobra.Command{
 		if !spin.IsTTY(os.Stdout) {
 			return fmt.Errorf("ui needs a terminal (stdout is not a TTY)")
 		}
-		return ui.Run(Vault)
+		return ui.Run(Vault, gwClient())
 	},
 }
 
