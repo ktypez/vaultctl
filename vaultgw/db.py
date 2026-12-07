@@ -55,6 +55,12 @@ CREATE TABLE IF NOT EXISTS pending (
   consumed_at  INTEGER                    -- when an allow was used
 );
 
+CREATE TABLE IF NOT EXISTS envelopes (        -- v2: entries re-wrapped to the
+  name        TEXT PRIMARY KEY,               -- gateway's X25519 key (§4.1)
+  blob        BLOB NOT NULL,
+  updated_at  INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS audit (
   ts          INTEGER NOT NULL,
   request_id  TEXT,
@@ -259,6 +265,31 @@ class GatewayDB:
                 "DELETE FROM pending WHERE expires_at <= ?", (now,)).rowcount
             self._conn.commit()
         return {"capabilities": caps, "pending": pend}
+
+    # -- v2 envelopes (offline store) -------------------------------------- #
+    def put_envelope(self, name: str, blob: bytes) -> None:
+        self._exec(
+            "INSERT INTO envelopes (name, blob, updated_at) VALUES (?, ?, ?)"
+            " ON CONFLICT(name) DO UPDATE SET"
+            " blob=excluded.blob, updated_at=excluded.updated_at",
+            (name, sqlite3.Binary(blob), _now()))
+
+    def get_envelope(self, name: str) -> Optional[dict]:
+        return self._one("SELECT * FROM envelopes WHERE name = ?", (name,))
+
+    def list_envelopes(self) -> list:
+        """Metadata only — the blob stays out of listings/logs."""
+        return self._all(
+            "SELECT name, updated_at, length(blob) AS size"
+            " FROM envelopes ORDER BY name")
+
+    def drop_envelope(self, name: str) -> bool:
+        cur = self._exec("DELETE FROM envelopes WHERE name = ?", (name,))
+        return cur.rowcount > 0
+
+    def clear_envelopes(self) -> int:
+        cur = self._exec("DELETE FROM envelopes", ())
+        return cur.rowcount
 
     # -- approvals (held requests) ----------------------------------------- #
     def open_pending(self, principal_id: str, entry_name: str, method: str,

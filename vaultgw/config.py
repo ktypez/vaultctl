@@ -34,6 +34,8 @@ class Config:
     token_ttl: int = 3600
     approval_timeout: int = 180
     allow_hosts: str = ""          # extra proxy egress hosts (comma list, globs)
+    envelope_key_file: str = ""    # X25519 private key for v2 envelopes (§4.1)
+    envelope_prefer: bool = True   # use a local envelope before the store
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -53,4 +55,9 @@ class Config:
             token_ttl=int(_env("VAULTGW_TOKEN_TTL", "3600")),
             approval_timeout=int(_env("VAULTGW_APPROVAL_TIMEOUT", "180")),
             allow_hosts=_env("VAULTGW_ALLOW_HOSTS", ""),
+            envelope_key_file=_env(
+                "VAULTGW_ENVELOPE_KEY_FILE",
+                os.path.join(_CONFIG, "vaultgw", "envelope.key")),
+            envelope_prefer=_env("VAULTGW_ENVELOPE_PREFER", "1").lower()
+            in ("1", "true", "yes"),
         )

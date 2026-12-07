@@ -199,6 +199,74 @@ def cmd_audit(args) -> int:
     return 0
 
 
+def cmd_envelope(args) -> int:
+    gw = _gateway(args)
+    action = args.action
+    if action == "sync":
+        names = args.entry or None
+        _print(gw.sync_envelopes(names), args.json)
+        return 0
+    if action == "list":
+        _print(gw.list_envelopes(), args.json)
+        return 0
+    if action == "clear":
+        _print({"cleared": gw.clear_envelopes()}, args.json)
+        return 0
+    if action == "pubkey":
+        _print({"public_key": gw.envelope_public_key().hex()}, args.json)
+        return 0
+    print(f"error: unknown envelope action {action!r}", file=sys.stderr)
+    return 2
+
+
+def _read_identity(args) -> str | None:
+    import os
+    if getattr(args, "identity", None):
+        return args.identity
+    path = getattr(args, "identity_file", None) or os.environ.get(
+        "VAULT_IDENTITY_FILE")
+    if path:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return f.read().strip()
+        except OSError as exc:
+            print(f"error: cannot read identity file: {exc}", file=sys.stderr)
+            return None
+    return os.environ.get("VAULT_IDENTITY")
+
+
+def cmd_deliver(args) -> int:
+    """Hand a value to a non-HTTP child via an fd or a 0400 credential file."""
+    from . import deliver
+    gw = _gateway(args)
+    token = _read_identity(args)
+    if not token:
+        print("error: no identity token (--identity-file, --identity or "
+              "VAULT_IDENTITY)", file=sys.stderr)
+        return 2
+    principal = gw.principal_by_token(token)
+    if not principal:
+        print("error: unknown or inactive identity", file=sys.stderr)
+        return 1
+    value, err = gw.fetch_for_delivery(principal, args.entry)
+    if value is None:
+        print(f"error: delivery denied ({err})", file=sys.stderr)
+        return 1
+    command = list(getattr(args, "command", []) or [])
+    if command[:1] == ["--"]:
+        command = command[1:]
+    if not command:
+        print("error: no command to run (usage: … -- CMD [ARGS…])",
+              file=sys.stderr)
+        return 2
+    use_credfile = bool(getattr(args, "credfile", False))
+    code = deliver.run_delivery(
+        command, value, use_credfile=use_credfile,
+        credfile_name=getattr(args, "credfile_name", "secret"),
+        cwd=getattr(args, "cwd", None))
+    return code if isinstance(code, int) else 1
+
+
 def cmd_serve(args) -> int:
     from .server import serve
     gw = _gateway(args)
@@ -290,6 +358,33 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("audit", help="recent gateway audit records")
     p.add_argument("-n", type=int, default=20)
     p.set_defaults(func=cmd_audit)
+
+    p = sub.add_parser("envelope",
+                       help="v2 envelope re-wrap: sync/list/clear/pubkey (§4.1)")
+    p.add_argument("action", choices=["sync", "list", "clear", "pubkey"])
+    p.add_argument("--entry", action="append", default=None,
+                   help="sync only these entries (repeatable; default all)")
+    p.set_defaults(func=cmd_envelope)
+
+    p = sub.add_parser(
+        "deliver",
+        help="run a child with an entry delivered via fd/credfile (never env)")
+    p.add_argument("--entry", required=True, help="store entry name")
+    p.add_argument("--identity-file", default=None,
+                   help="file holding the vct_… identity token (0600)")
+    p.add_argument("--identity", default=None,
+                   help="identity token inline (prefer --identity-file)")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--fd", dest="fd", action="store_true",
+                      help="deliver via an inherited memfd (default)")
+    mode.add_argument("--credfile", dest="credfile", action="store_true",
+                      help="deliver via a 0400 file in a 0700 temp dir")
+    p.add_argument("--credfile-name", default="secret",
+                   help="file name inside the credential dir")
+    p.add_argument("--cwd", default=None, help="child working directory")
+    p.add_argument("command", nargs=argparse.REMAINDER,
+                   help="-- command and arguments for the child")
+    p.set_defaults(func=cmd_deliver)
 
     p = sub.add_parser("ca", help="create/show the MITM CA (public cert only)")
     p.add_argument("--export", default=None,

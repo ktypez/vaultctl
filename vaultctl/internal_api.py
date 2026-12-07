@@ -7,11 +7,12 @@ single bearer token (``X-Store-Token``) *and* a filesystem boundary — the
 socket lives in a directory only the gateway's uid can open (see
 ``docs/gateway.md``).
 
-Routes (all GET):
+Routes:
 
     /internal/health             -> {ok, unlocked}
     /internal/entries            -> metadata only (never values)
     /internal/materialize?entry=&request_id= -> {name, value}   (only while unlocked)
+    /internal/rewrap             -> POST {names, recipient} -> {entries: {name: hex}}  (only while unlocked)
 
 The store injects its behaviour as callables, so this module stays decoupled
 from ``app.py`` and is trivially testable.
@@ -80,7 +81,7 @@ class _Ctx:
     """Config + injected callables the handler needs, built by ``start``."""
 
     def __init__(self, *, token, consumer, allow, entries_fn, materialize_fn,
-                 unlocked_fn, audit_fn):
+                 unlocked_fn, audit_fn, rewrap_fn=None):
         self.token = token
         self.consumer = consumer
         self.allow = list(allow or [])
@@ -88,6 +89,7 @@ class _Ctx:
         self._materialize = materialize_fn
         self._unlocked = unlocked_fn
         self._audit = audit_fn
+        self._rewrap = rewrap_fn
 
     def allowed(self, name):
         return entry_allowed(name, self.allow)
@@ -110,6 +112,16 @@ class _Ctx:
 
     def materialize(self, name):
         return self._materialize(name)
+
+    def rewrap(self, names, recipient_hex):
+        """Return ``{name: hex_blob}`` for the names the store may hand over.
+
+        ``recipient_hex`` is the gateway's X25519 public key. The value is never
+        returned here in the clear: the store re-encrypts under that key.
+        """
+        if self._rewrap is None:
+            return None
+        return self._rewrap(names, recipient_hex)
 
     def audit(self, action, name, decision, reason, request_id=None):
         detail = {"consumer": self.consumer, "via": "internal"}
@@ -176,6 +188,57 @@ class _Handler(BaseHTTPRequestHandler):
                   reason, request_id)
         self._reply(status, payload)
 
+    def do_POST(self):
+        if not self._authorized():
+            self._reply(401, {"error": "unauthorized"})
+            return
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path != "/internal/rewrap":
+            self._reply(404, {"error": "not found"})
+            return
+        self._rewrap()
+
+    def _rewrap(self):
+        ctx = self.server.ctx
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+        except (ValueError, UnicodeDecodeError):
+            ctx.audit("rewrap", "*", "deny", "bad_request")
+            self._reply(400, {"error": "invalid json"})
+            return
+        if ctx._rewrap is None:
+            ctx.audit("rewrap", "*", "deny", "unsupported")
+            self._reply(501, {"error": "rewrap unsupported"})
+            return
+        names = body.get("names")
+        recipient = body.get("recipient", "")
+        if not isinstance(names, list) or not names or not isinstance(recipient, str) \
+                or not recipient:
+            ctx.audit("rewrap", "*", "deny", "bad_request")
+            self._reply(400, {"error": "names and recipient are required"})
+            return
+        allowed = [n for n in names if isinstance(n, str) and ctx.allowed(n)]
+        if not allowed:
+            ctx.audit("rewrap", "*", "deny", "out_of_scope")
+            self._reply(403, {"error": "out of scope"})
+            return
+        try:
+            result = ctx.rewrap(allowed, recipient)
+        except Exception:
+            ctx.audit("rewrap", "*", "deny", "error")
+            self._reply(500, {"error": "rewrap failed"})
+            return
+        if result is None:
+            ctx.audit("rewrap", "*", "deny", "unsupported")
+            self._reply(501, {"error": "rewrap unsupported"})
+            return
+        for name in allowed:
+            ok = name in result
+            ctx.audit("rewrap", name, "allow" if ok else "deny",
+                      "ok" if ok else "unavailable")
+        self._reply(200, {"entries": result})
+
 
 class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
@@ -188,6 +251,7 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
 def start(*, socket_path, token_file, consumer, allow,
           entries_fn, materialize_fn, unlocked_fn, audit_fn,
+          rewrap_fn=None,
           socket_mode=0o600, socket_gid=None,
           token_mode=0o600, token_gid=None):
     """Bind the internal surface and serve it on a daemon thread.
@@ -202,7 +266,7 @@ def start(*, socket_path, token_file, consumer, allow,
     ctx = _Ctx(
         token=token, consumer=consumer, allow=allow,
         entries_fn=entries_fn, materialize_fn=materialize_fn,
-        unlocked_fn=unlocked_fn, audit_fn=audit_fn,
+        unlocked_fn=unlocked_fn, audit_fn=audit_fn, rewrap_fn=rewrap_fn,
     )
     directory = os.path.dirname(socket_path)
     if directory:
