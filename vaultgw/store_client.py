@@ -40,25 +40,31 @@ class StoreClient:
         with open(self.token_file, "r", encoding="utf-8") as f:
             return f.read().strip()
 
-    def _request(self, path: str) -> tuple[int, dict]:
+    def _request(self, path: str, method: str = "GET",
+                 body: Optional[dict] = None) -> tuple[int, dict]:
         try:
             token = self._token()
         except OSError as exc:
             raise StoreError(f"cannot read store token: {exc}") from exc
+        payload = None
+        headers = {"X-Store-Token": token}
+        if body is not None:
+            payload = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
         conn = _UnixHTTPConnection(self.socket_path, self.timeout)
         try:
-            conn.request("GET", path, headers={"X-Store-Token": token})
+            conn.request(method, path, body=payload, headers=headers)
             resp = conn.getresponse()
-            body = resp.read()
+            raw = resp.read()
         except OSError as exc:
             raise StoreError(f"store unreachable: {exc}") from exc
         finally:
             conn.close()
         try:
-            payload = json.loads(body.decode("utf-8")) if body else {}
+            parsed = json.loads(raw.decode("utf-8")) if raw else {}
         except ValueError:
-            payload = {}
-        return resp.status, payload
+            parsed = {}
+        return resp.status, parsed
 
     # -- routes ------------------------------------------------------------ #
     def health(self) -> dict:
@@ -91,3 +97,15 @@ class StoreClient:
             params["request_id"] = request_id
         q = urllib.parse.urlencode(params)
         return self._request(f"/internal/materialize?{q}")
+
+    def rewrap(self, names: list, recipient_hex: str) -> tuple[int, dict]:
+        """Ask the store to re-encrypt ``names`` to the gateway's public key.
+
+        Returns ``(status, payload)``; on 200 ``payload["entries"]`` maps each
+        name to a hex envelope. **No plaintext crosses this call** — the store
+        wraps under the public key and the gateway unwraps locally (§4.1). A
+        501 means the store predates the route and the caller may fall back.
+        """
+        return self._request(
+            "/internal/rewrap", "POST",
+            {"names": list(names), "recipient": recipient_hex})

@@ -38,6 +38,11 @@ from flask import (
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.asymmetric.x25519 import (
+    X25519PrivateKey,
+    X25519PublicKey,
+)
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 # --------------------------------------------------------------------------- #
 # Configuration
@@ -475,6 +480,56 @@ def _internal_materialize(name):
     return 200, {"name": name, "value": value.decode("utf-8", "replace")}
 
 
+# --- v2 envelope re-wrap (docs/gateway.md §4.1) ---------------------------- #
+# The store only ever *wraps* to the gateway's X25519 public key; it never holds
+# the matching private key, so a compromise after re-wrap cannot open the
+# envelopes. The blob format must match vaultgw/envelope.py.
+_ENVELOPE_VERSION = 0x01
+_ENVELOPE_INFO = b"vaultgw-envelope-v1"
+
+
+def _envelope_wrap(public_raw: bytes, plaintext: bytes) -> bytes:
+    ephemeral = X25519PrivateKey.generate()
+    ephemeral_pub = ephemeral.public_key().public_bytes_raw()
+    shared = ephemeral.exchange(X25519PublicKey.from_public_bytes(public_raw))
+    key = HKDF(algorithm=hashes.SHA256(), length=32, salt=None,
+               info=_ENVELOPE_INFO).derive(shared)
+    nonce = secrets.token_bytes(NONCE_LEN)
+    ct = AESGCM(key).encrypt(nonce, plaintext, ephemeral_pub)
+    return bytes([_ENVELOPE_VERSION]) + ephemeral_pub + nonce + ct
+
+
+def _internal_rewrap(names, recipient_hex):
+    """Return ``{name: hex_blob}`` re-encrypted to the gateway's public key.
+
+    Only while unlocked; each value is decrypted with the live key and
+    immediately re-wrapped. A name that cannot be read is omitted (the gateway
+    reports it as a failed re-wrap) rather than aborting the whole batch.
+    """
+    key = live_key()
+    if key is None:
+        return {}
+    try:
+        recipient = bytes.fromhex(recipient_hex)
+    except (ValueError, TypeError):
+        return {}
+    if len(recipient) != 32:
+        return {}
+    entries = _internal_entries()
+    out = {}
+    for name in names:
+        entry = entries.get(name)
+        if not entry:
+            continue
+        try:
+            value = decrypt(key, bytes.fromhex(entry["nonce"]),
+                            bytes.fromhex(entry["ct"]))
+            out[name] = _envelope_wrap(recipient, value).hex()
+        except Exception:
+            continue
+    return out
+
+
 def start_internal_api():
     """Bind the internal gateway surface and serve it on a daemon thread."""
     global _internal_server
@@ -504,6 +559,7 @@ def start_internal_api():
         materialize_fn=_internal_materialize,
         unlocked_fn=lambda: live_key() is not None,
         audit_fn=audit,
+        rewrap_fn=_internal_rewrap,
         socket_mode=INTERNAL_SOCKET_MODE,
         socket_gid=socket_gid,
         token_mode=INTERNAL_TOKEN_MODE,

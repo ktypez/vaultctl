@@ -5,10 +5,11 @@ both drive this class, so the rules live in exactly one place.
 """
 from __future__ import annotations
 
+import os
 import time
 from typing import Optional
 
-from . import tokens
+from . import envelope, tokens
 from .config import Config
 from .db import GatewayDB
 from .policy import host_allowed, tier_allows, valid_tier
@@ -185,6 +186,55 @@ class Gateway:
                     "entry": entry_name}
         return {"decision": "allow", "reason": "ok", "entry": entry_name}
 
+    # -- raw-bytes delivery (--fd / --credfile, §7, §9) -------------------- #
+    def authorize_delivery(self, principal: dict, entry_name: str) -> dict:
+        """Decide whether ``principal`` may receive ``entry`` as raw bytes.
+
+        Raw delivery is only for consumers that cannot speak HTTP: the
+        ``trusted`` and ``service`` tiers. An ``agent`` must use the proxy and
+        never receives a value (§2, §7). ``needs_approval`` entries need a live
+        single-shot approval — there is no request to hold here.
+        """
+        entry = self.db.get_entry(entry_name)
+        if not entry:
+            return {"decision": "deny", "reason": "unknown_entry",
+                    "entry": entry_name}
+        if principal.get("tier") not in ("trusted", "service"):
+            return {"decision": "deny", "reason": "tier_not_deliverable",
+                    "entry": entry_name}
+        if not tier_allows(principal["tier"], entry["tier_min"]):
+            return {"decision": "deny", "reason": "tier", "entry": entry_name}
+        if entry["needs_approval"]:
+            approval = self.db.active_approval(principal["id"], entry_name)
+            if not (approval and approval["decision"] == "allow"):
+                return {"decision": "deny", "reason": "needs_approval",
+                        "entry": entry_name}
+        return {"decision": "allow", "reason": "ok", "entry": entry_name}
+
+    def fetch_for_delivery(self, principal: dict, entry_name: str
+                           ) -> tuple[Optional[str], Optional[str]]:
+        """Authorize + materialize a value for raw delivery.
+
+        On success an approval (if any) is consumed exactly once and the use is
+        audited as ``deliver``. Returns ``(value, error)``; ``value is None``
+        means deny/fail-closed.
+        """
+        decision = self.authorize_delivery(principal, entry_name)
+        if decision["decision"] != "allow":
+            self.db.audit("deny", decision["reason"],
+                          principal=principal["id"], entry=entry_name)
+            return None, decision["reason"]
+        value, err = self.materialize(entry_name)
+        if value is None:
+            self.db.audit("deny", f"materialize_failed:{err}",
+                          principal=principal["id"], entry=entry_name)
+            return None, err
+        if self.db.get_entry(entry_name)["needs_approval"]:
+            self.db.consume_approval(principal["id"], entry_name)
+        self.db.audit("allow", "deliver", principal=principal["id"],
+                      entry=entry_name)
+        return value, None
+
     # -- approvals (held requests, §7) ------------------------------------- #
     def request_approval(self, principal: dict, entry: dict, method: str,
                          host: str, path: str) -> dict:
@@ -220,7 +270,23 @@ class Gateway:
         record correlates with the gateway's (§10). The value is returned to the
         caller and must never be logged. A locked or unreachable store yields
         ``(None, reason)`` — the caller fails closed.
+
+        If a v2 envelope for this entry exists (§4.1) and ``envelope_prefer`` is
+        set, it is unwrapped locally and the store is never contacted — this is
+        what lets the store stay relocked/offline after one re-wrap sync.
         """
+        if self.config.envelope_prefer:
+            row = self.db.get_envelope(entry_name)
+            if row is not None:
+                try:
+                    return envelope.unwrap(self._envelope_private(),
+                                           bytes(row["blob"])).decode(
+                        "utf-8", "replace"), None
+                except Exception:
+                    # A corrupt/wrong-key envelope must not silently fall back
+                    # to a different source: fail closed and let an operator
+                    # re-sync, rather than mask the problem.
+                    return None, "envelope_undecryptable"
         try:
             status, payload = self.store.materialize(entry_name, request_id)
         except StoreError as exc:
@@ -228,3 +294,84 @@ class Gateway:
         if status == 200 and isinstance(payload.get("value"), str):
             return payload["value"], None
         return None, str(payload.get("error") or f"store_{status}")
+
+    # -- v2 envelopes (offline store, §4.1) -------------------------------- #
+    def _envelope_private(self) -> bytes:
+        path = self.config.envelope_key_file or os.path.join(
+            os.path.dirname(self.config.db_path), "envelope.key")
+        private, _public = envelope.load_or_create_keypair(path)
+        return private
+
+    def envelope_public_key(self) -> bytes:
+        path = self.config.envelope_key_file or os.path.join(
+            os.path.dirname(self.config.db_path), "envelope.key")
+        _private, public = envelope.load_or_create_keypair(path)
+        return public
+
+    def sync_envelopes(self, names: Optional[list] = None) -> dict:
+        """Re-wrap entries under the gateway key so the store can go offline.
+
+        The store decrypts each value with its live key and immediately
+        re-encrypts it to the gateway's X25519 public key; only ciphertext
+        crosses the socket, and only ciphertext is stored locally (§4.1). After
+        this, the store may be relocked or taken offline and
+        :meth:`materialize` still resolves from the envelope.
+
+        A store that predates ``/internal/rewrap`` (501) is handled by pulling
+        each plaintext and wrapping it gateway-side — same trust boundary, one
+        extra exposure. Returns ``{synced, failed, store_reachable}``.
+        """
+        public = self.envelope_public_key()
+        targets = names or [e["name"] for e in self.db.list_entries()]
+        if not targets:
+            return {"synced": 0, "failed": [], "store_reachable": True}
+        try:
+            status, payload = self.store.rewrap(targets, public.hex())
+        except StoreError:
+            return {"synced": 0, "failed": list(targets),
+                    "store_reachable": False}
+        if status in (501, 404):          # old store: fall back to pull+wrap
+            return self._sync_envelopes_pull(targets, public)
+        if status != 200 or not isinstance(payload.get("entries"), dict):
+            return {"synced": 0, "failed": list(targets), "store_reachable": True}
+        wrapped = payload["entries"]
+        synced, failed = 0, []
+        for name in targets:
+            blob_hex = wrapped.get(name)
+            if not isinstance(blob_hex, str):
+                failed.append(name)
+                continue
+            try:
+                self.db.put_envelope(name, bytes.fromhex(blob_hex))
+                synced += 1
+            except ValueError:
+                failed.append(name)
+        self.db.audit("allow" if not failed else "deny", "sync_envelopes",
+                      entry=None)
+        return {"synced": synced, "failed": failed, "store_reachable": True}
+
+    def _sync_envelopes_pull(self, targets: list, public: bytes) -> dict:
+        """Compatibility path: pull plaintext then wrap in the gateway."""
+        synced, failed = 0, []
+        for name in targets:
+            try:
+                status, payload = self.store.materialize(name)
+            except StoreError:
+                failed.append(name)
+                continue
+            if status != 200 or not isinstance(payload.get("value"), str):
+                failed.append(name)
+                continue
+            self.db.put_envelope(
+                name, envelope.wrap(public, payload["value"].encode("utf-8")))
+            synced += 1
+        self.db.audit("allow" if not failed else "deny", "sync_envelopes",
+                      entry=None)
+        return {"synced": synced, "failed": failed,
+                "store_reachable": not (failed and synced == 0)}
+
+    def list_envelopes(self) -> list:
+        return self.db.list_envelopes()
+
+    def clear_envelopes(self) -> int:
+        return self.db.clear_envelopes()

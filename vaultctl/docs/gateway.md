@@ -106,11 +106,14 @@ gateway. Authenticated with `X-Store-Token` (a 0600 file both sides read).
 | Route (internal) | Method | Purpose |
 | --- | --- | --- |
 | `/internal/entries` | GET | metadata only: `name, host, tier_min, needs_approval, updated` |
-| `/internal/materialize` | GET | `?entry=NAME` → plaintext (or an fd) for the gateway to inject |
+| `/internal/materialize` | GET | `?entry=NAME` → plaintext for the gateway to inject (only while unlocked) |
+| `/internal/rewrap` | POST | `{names, recipient}` → `{entries: {name: hex}}`, each value re-encrypted to the gateway's X25519 public key (§4.1 v2; only while unlocked) |
 | `/internal/health` | GET | liveness for unit supervision |
 
 Materialization is audited on the store side
-(`action=materialize, name=…, consumer=gateway, decision=allow|deny, reason=…`).
+(`action=materialize, name=…, consumer=gateway, decision=allow|deny, reason=…`),
+as is `rewrap` (`action=rewrap`, one row per entry). Neither ever records a
+value.
 
 #### Two delivery designs
 
@@ -123,8 +126,19 @@ Materialization is audited on the store side
   **re-encrypts** each relevant entry under a key held by the gateway (envelope
   re-wrap), hands the gateway a ciphertext it can open alone, then the store can
   be **relocked / taken offline**. This is the ideal form of the split: after one
-  human unlock, the store is no longer reachable at all. More work; deferred to
-  Phase 3+.
+  human unlock, the store is no longer reachable at all.
+
+  Landed in **P4**. A human operator runs `vaultgw envelope sync` while the store
+  is unlocked. The store decrypts each entry with its live key and immediately
+  re-wraps it to the gateway's **X25519** public key (`vaultgw envelope pubkey`);
+  only ciphertext crosses the socket. The blob is
+  `version(1) || ephemeral_pub(32) || nonce(12) || AES-256-GCM ciphertext`, the
+  ECDH secret keyed through HKDF-SHA256, the ephemeral public key authenticated
+  as GCM AAD, and a fresh ephemeral key per entry. The gateway holds the private
+  key (`VAULTGW_ENVELOPE_KEY_FILE`, `0600`) and unwraps locally in
+  `Gateway.materialize`, so `materialize` no longer needs the store to be
+  reachable or unlocked. A store that predates the route (HTTP `501`) falls back
+  to the v1 pull, same trust boundary.
 
 ### 4.2 agent ↔ gateway
 
@@ -348,6 +362,26 @@ sealed; it never appears in `/proc/environ`, `ps e`, shell history, or a
 transcript. It **does** enter the consumer's memory at the moment of use — a
 deliberate, documented trade-off for consumers that cannot speak HTTP.
 
+Landed in **P4** as a gateway-side command so policy and materialization stay in
+one place and the value never touches the environment:
+
+```sh
+# a service consumer with a vct_… identity token (0600 file), run offline via
+# its envelope after `vaultgw envelope sync`:
+vaultgw deliver --entry DBURL --identity-file /run/creds/svc.vct \
+    --fd -- /usr/local/bin/migrate          # child reads /proc/self/fd/$VAULTGW_CRED_FD
+vaultgw deliver --entry DBURL --identity-file /run/creds/svc.vct \
+    --credfile -- python -c 'open(__import__("os").environ["VAULTGW_CREDFILE"])'
+```
+
+Only the `trusted` and `service` tiers may use raw delivery; an `agent` is
+refused (`tier_not_deliverable`) and must go through the proxy, which never
+releases a value. A `needs_approval` entry requires a live single-shot approval,
+consumed on the delivery. The child sees the fd number or file path (never the
+value) and a credential file is removed when it exits. The operator-side
+`exec --fd` mirror on the Go `vaultctl` CLI remains a follow-up; the gateway
+command is the enforcement point.
+
 ---
 
 ## 10. Audit & observability
@@ -397,7 +431,8 @@ to a principal — which the current single-stream log cannot.
 
 | Condition | Behaviour |
 | --- | --- |
-| Store locked / unreachable | `materialize` fails → request dropped (never sent without the key) |
+| Store locked / unreachable | `materialize` fails → request dropped (never sent without the key); with a local envelope (§4.1) the value still resolves |
+| Envelope undecryptable (wrong key / tampered) | deny — no silent fall-through to the store; re-sync to repair |
 | Gateway cannot classify a request | no substitution; if it is a CONNECT to an unbound host → refused |
 | Token expired / revoked / unknown | treat as unauthenticated → deny |
 | Approval timed out | request dropped |
@@ -437,7 +472,7 @@ to a principal — which the current single-stream log cannot.
 P0 → P2 can run in one uid first (process split only) and gain the uid split in
 P3 without changing interfaces.
 
-**Status:** P0 + P1 + P2 + P3 landed.
+**Status:** P0 + P1 + P2 + P3 + P4 landed.
 
 - **P0** — `vaultctl/internal_api.py` (+ wiring in `app.py`,
   `tests/test_internal_api.py`, `VAULT_INTERNAL=1` in the unit).
@@ -492,6 +527,26 @@ P3 without changing interfaces.
     password once from a `LoadCredential=` file (`VAULT_UNLOCK_CREDENTIAL`) and
     keeps only the derived key in RAM — the P0 session-borrow gap is closed.
 
+- **P4** — optional raw-bytes delivery and the v2 envelope re-wrap.
+  - **Envelope codec** — `vaultgw/envelope.py` (X25519 + HKDF-SHA256 +
+    AES-256-GCM); the store half is `vaultctl/app.py::_envelope_wrap`, which
+    only ever sees the **public** key. `tests/test_gateway_p4.py` asserts the two
+    halves interoperate and that a wrong key or a tampered blob fails.
+  - **Re-wrap** — `vaultgw envelope sync|list|clear|pubkey`; the store route is
+    `POST /internal/rewrap` (§4.1). After a sync, `vaultgw` resolves values from
+    its local envelopes with the store relocked **and offline** (an end-to-end
+    test drives the real store socket, then shuts it down). A `501` (old store)
+    falls back to the v1 pull.
+  - **Raw delivery** — `vaultgw deliver … -- fd|credfile -- CMD` (§9) via
+    `vaultgw/deliver.py`: an inherited memfd (`VAULTGW_CRED_FD`) or a `0400` file
+    in a `0700` dir (`VAULTGW_CREDFILE`) that is removed on exit. The value is
+    never placed in the environment. Only `trusted`/`service` principals may use
+    it (`authorize_delivery` / `fetch_for_delivery` in `core.py`); an `agent` is
+    refused, and a `needs_approval` entry consumes a single-shot approval.
+  - `tests/test_gateway_p4.py` (29 tests) covers the codec, envelope-preferred
+    materialization and fail-closed behaviour, the re-wrap sync and offline
+    path, delivery policy, and the fd/credfile mechanism.
+
 ---
 
 ## 15. Configuration
@@ -534,6 +589,8 @@ Gateway (new, `VAULTGW_*`):
 | `VAULTGW_CA_DIR` | `~/.local/share/vaultgw/ca` | MITM CA cert + key (0600) |
 | `VAULTGW_APPROVAL_TIMEOUT` | `180` | seconds a held request waits |
 | `VAULTGW_ALLOW_HOSTS` | *(none)* | extra proxy egress hosts (comma list, `*.` globs); entry hosts are always allowed |
+| `VAULTGW_ENVELOPE_KEY_FILE` | `~/.config/vaultgw/envelope.key` | X25519 private key for v2 envelopes (`0600`, created on first use) |
+| `VAULTGW_ENVELOPE_PREFER` | `1` | prefer a local envelope over the store; `0` always pulls from the store |
 
 `VAULTGW_ALLOW_PUBLIC=1` is the only way to bind the control server to a
 non-loopback address; without it the gateway refuses to start. There is no
@@ -546,6 +603,9 @@ override for the enrollment guard: a TTY and an unlocked store are required.
 python -m vaultgw init
 python -m vaultgw sync
 python -m vaultgw enroll t3-agent --tier agent      # prints vct_… exactly once
+
+# optional (P4): re-wrap the entries now, so the store can be locked/offline
+python -m vaultgw envelope sync
 
 # the two loops (separate processes; P3 gives them their own uid)
 python -m vaultgw serve                              # control: 127.0.0.1:8790
