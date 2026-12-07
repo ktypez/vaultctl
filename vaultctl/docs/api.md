@@ -14,10 +14,37 @@ cookie-based (`sid`).
 | POST | `/api/lock` | session + CSRF | close session |
 | GET | `/api/entries` | session | list entry names |
 | GET | `/api/entries/<name>` | session | read one value `{name, value}` |
-| POST | `/api/entries` | session + CSRF | create/update `{name, value}` |
+| POST | `/api/entries` | session + CSRF | create/update `{name, value, host?, tier_min?, needs_approval?}` |
 | DELETE | `/api/entries/<name>` | session + CSRF | remove one |
 | POST | `/api/change-password` | session + CSRF | rotate master pw |
 | GET | `/api/audit?n=N` | session | last N audit records |
+
+### Entry metadata (for the gateway)
+
+`host`, `tier_min` (`trusted`/`agent`/`service`/`none`, default `agent`) and
+`needs_approval` are optional fields on `POST /api/entries`. They are kept
+across updates unless explicitly overwritten, and drive the credentials
+gateway's host-pinning and tier policy (see [Credentials gateway](gateway.md)).
+They are metadata only — never returned by the internal metadata route.
+
+## Internal surface (gateway only)
+
+A separate HTTP surface over a unix socket (`VAULT_INTERNAL_SOCKET`,
+default `$VAULT_DATA_DIR/internal.sock`), bound to `0600` inside the `0700`
+data dir and authenticated with a bearer token (`X-Store-Token`, read from
+`VAULT_INTERNAL_TOKEN_FILE`, a `0600` file). Enabled with `VAULT_INTERNAL=1`.
+It is **not** part of the browser API: no cookies, no CSRF.
+
+| Method | Path | Auth | Purpose |
+| ------ | ---- | ---- | ------- |
+| GET | `/internal/health` | token | `{ok, unlocked}` |
+| GET | `/internal/entries` | token | metadata only — `name, host, tier_min, needs_approval` |
+| GET | `/internal/materialize?entry=N` | token | `{name, value}` while unlocked; `423` when locked, `404` unknown, `403` out of scope |
+
+`VAULT_INTERNAL_SCOPE` is an optional comma-separated glob allow-list of entry
+names the gateway may materialize (empty = all). Materialization is audited
+(`action=materialize`, `detail.consumer=gateway`); values are never written to
+the audit log.
 
 ## Errors
 
@@ -42,6 +69,7 @@ cookie-based (`sid`).
 }
 ```
 
-`action` ∈ {setup, unlock, lock, list, get, set, delete}. `decision` ∈
-{allow, deny}. `reason` ∈ {ok, locked, not_found, decrypt_failed,
-bad_password, auth, created, …}. Secret values are **never** included.
+`action` ∈ {setup, unlock, lock, list, get, set, delete, materialize}.
+`decision` ∈ {allow, deny}. `reason` ∈ {ok, locked, not_found,
+decrypt_failed, bad_password, auth, created, out_of_scope, bad_request, …}.
+Secret values are **never** included.

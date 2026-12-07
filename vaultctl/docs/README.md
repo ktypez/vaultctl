@@ -5,3 +5,4 @@
 - [Security & threat model](security.md) — what vaultctl protects against, and what it doesn't
 - [Deployment](deployment.md) — source vs. service root, systemd, backups
 - [Backups](backup.md) — weekly encrypted offsite snapshots: install, operate, restore
+- [Credentials gateway](gateway.md) — *draft*: split-role store + agent-facing mediator, scoped capability tokens, host-pinned proxy
