@@ -9,6 +9,7 @@ one instance.
 from __future__ import annotations
 
 import os
+import secrets
 import sqlite3
 import threading
 import time
@@ -49,7 +50,9 @@ CREATE TABLE IF NOT EXISTS pending (
   method       TEXT, host TEXT, path TEXT,
   created_at   INTEGER NOT NULL,
   expires_at   INTEGER NOT NULL,
-  decision     TEXT                       -- NULL | allow | deny
+  decision     TEXT,                      -- NULL (waiting) | allow | deny
+  decided_at   INTEGER,                   -- when a human decided
+  consumed_at  INTEGER                    -- when an allow was used
 );
 
 CREATE TABLE IF NOT EXISTS audit (
@@ -83,7 +86,16 @@ class GatewayDB:
         with self._lock:
             self._conn.execute("PRAGMA foreign_keys = ON")
             self._conn.executescript(SCHEMA)
+            self._migrate()
             self._conn.commit()
+
+    def _migrate(self) -> None:
+        """Additive migrations for databases created by an earlier phase."""
+        cols = {r["name"] for r in self._conn.execute(
+            "PRAGMA table_info(pending)").fetchall()}
+        for name, ddl in (("decided_at", "INTEGER"), ("consumed_at", "INTEGER")):
+            if name not in cols:
+                self._conn.execute(f"ALTER TABLE pending ADD COLUMN {name} {ddl}")
 
     def close(self) -> None:
         with self._lock:
@@ -227,6 +239,102 @@ class GatewayDB:
                 (placeholder,))
             self._conn.commit()
             return True
+
+    def purge_principal(self, principal_id: str) -> None:
+        """Delete a revoked principal's capabilities and pending approvals."""
+        with self._lock:
+            self._conn.execute("DELETE FROM tokens WHERE principal_id = ?",
+                               (principal_id,))
+            self._conn.execute("DELETE FROM pending WHERE principal_id = ?",
+                               (principal_id,))
+            self._conn.commit()
+
+    def purge_expired(self) -> dict:
+        """Drop expired capabilities and stale approvals. Returns counts."""
+        now = _now()
+        with self._lock:
+            caps = self._conn.execute(
+                "DELETE FROM tokens WHERE expires_at <= ?", (now,)).rowcount
+            pend = self._conn.execute(
+                "DELETE FROM pending WHERE expires_at <= ?", (now,)).rowcount
+            self._conn.commit()
+        return {"capabilities": caps, "pending": pend}
+
+    # -- approvals (held requests) ----------------------------------------- #
+    def open_pending(self, principal_id: str, entry_name: str, method: str,
+                     host: str, path: str, ttl: int) -> dict:
+        """Return the open approval for this pair, creating one if needed.
+
+        A previously-decided, unconsumed row is returned as-is (so a retry sees
+        an allow/deny); otherwise an undecided row is reused, so an agent that
+        retries while waiting does not spawn duplicates.
+        """
+        now = _now()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM pending WHERE principal_id = ? AND entry_name = ?"
+                " AND consumed_at IS NULL AND expires_at > ?"
+                " ORDER BY created_at DESC LIMIT 1",
+                (principal_id, entry_name, now)).fetchone()
+            if row:
+                return dict(row)
+            pid = secrets.token_hex(8)
+            self._conn.execute(
+                "INSERT INTO pending (id, principal_id, entry_name, method, host,"
+                " path, created_at, expires_at, decision, decided_at, consumed_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)",
+                (pid, principal_id, entry_name, method, host, path, now,
+                 now + max(1, int(ttl))))
+            self._conn.commit()
+            return dict(self._conn.execute(
+                "SELECT * FROM pending WHERE id = ?", (pid,)).fetchone())
+
+    def pending(self, pending_id: str) -> Optional[dict]:
+        return self._one("SELECT * FROM pending WHERE id = ?", (pending_id,))
+
+    def list_pending(self, active_only: bool = True) -> list:
+        if active_only:
+            return self._all(
+                "SELECT * FROM pending WHERE consumed_at IS NULL"
+                " AND expires_at > ? ORDER BY created_at DESC", (_now(),))
+        return self._all(
+            "SELECT * FROM pending ORDER BY created_at DESC")
+
+    def list_open_pending(self) -> list:
+        """Awaiting a human: undecided, unused and unexpired."""
+        return self._all(
+            "SELECT * FROM pending WHERE decision IS NULL"
+            " AND consumed_at IS NULL AND expires_at > ?"
+            " ORDER BY created_at DESC", (_now(),))
+
+    def decide_pending(self, pending_id: str, decision: str) -> bool:
+        """Record a human decision on an open, unexpired approval."""
+        if decision not in ("allow", "deny"):
+            raise ValueError("decision must be allow or deny")
+        now = _now()
+        cur = self._exec(
+            "UPDATE pending SET decision = ?, decided_at = ?"
+            " WHERE id = ? AND decision IS NULL AND consumed_at IS NULL"
+            " AND expires_at > ?",
+            (decision, now, pending_id, now))
+        return cur.rowcount > 0
+
+    def active_approval(self, principal_id: str, entry_name: str) -> Optional[dict]:
+        """The latest decided, unconsumed, unexpired approval for a pair."""
+        return self._one(
+            "SELECT * FROM pending WHERE principal_id = ? AND entry_name = ?"
+            " AND decision IS NOT NULL AND consumed_at IS NULL AND expires_at > ?"
+            " ORDER BY created_at DESC LIMIT 1",
+            (principal_id, entry_name, _now()))
+
+    def consume_approval(self, principal_id: str, entry_name: str) -> bool:
+        """Mark an allow as used so a single approval authorizes one request."""
+        cur = self._exec(
+            "UPDATE pending SET consumed_at = ?"
+            " WHERE principal_id = ? AND entry_name = ? AND decision = 'allow'"
+            " AND consumed_at IS NULL AND expires_at > ?",
+            (_now(), principal_id, entry_name, _now()))
+        return cur.rowcount > 0
 
     # -- audit ------------------------------------------------------------- #
     def audit(self, decision: str, reason: str, principal: Optional[str] = None,

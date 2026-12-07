@@ -38,6 +38,11 @@ class InternalApiTests(unittest.TestCase):
             "INTERNAL_SOCKET": vault.INTERNAL_SOCKET,
             "INTERNAL_TOKEN_FILE": vault.INTERNAL_TOKEN_FILE,
             "INTERNAL_SCOPE": vault.INTERNAL_SCOPE,
+            "INTERNAL_SOCKET_MODE": vault.INTERNAL_SOCKET_MODE,
+            "INTERNAL_SOCKET_GROUP": vault.INTERNAL_SOCKET_GROUP,
+            "INTERNAL_TOKEN_MODE": vault.INTERNAL_TOKEN_MODE,
+            "UNLOCK_CREDENTIAL": vault.UNLOCK_CREDENTIAL,
+            "_service_key": vault._service_key,
         }
         vault.DATA_DIR = self.tmp.name
         vault.VAULT_PATH = os.path.join(self.tmp.name, "credentials.enc")
@@ -48,6 +53,11 @@ class InternalApiTests(unittest.TestCase):
         vault.INTERNAL_SOCKET = os.path.join(self.tmp.name, "internal.sock")
         vault.INTERNAL_TOKEN_FILE = os.path.join(self.tmp.name, "internal.token")
         vault.INTERNAL_SCOPE = []
+        vault.INTERNAL_SOCKET_MODE = 0o600
+        vault.INTERNAL_SOCKET_GROUP = ""
+        vault.INTERNAL_TOKEN_MODE = 0o600
+        vault.UNLOCK_CREDENTIAL = ""
+        vault._service_key = None
         vault._sessions.clear()
         vault.stop_internal_api()
         self.client = vault.app.test_client()
@@ -186,6 +196,68 @@ class InternalApiTests(unittest.TestCase):
         self.assertEqual(mat[0]["decision"], "allow")
         self.assertEqual(mat[0]["detail"]["consumer"], "gateway")
         self.assertNotIn("sk-secret", json.dumps(records))
+
+    def test_materialize_audit_carries_the_request_id(self):
+        self._add_entry("OPENROUTER_KEY", "sk-secret")
+        self._start()
+        self._get("/internal/materialize?entry=OPENROUTER_KEY&request_id=flow-9",
+                  token=self.token)
+        with open(vault.AUDIT_PATH, encoding="utf-8") as f:
+            records = [json.loads(line) for line in f if line.strip()]
+        mat = [r for r in records if r["action"] == "materialize"]
+        self.assertEqual(mat[0]["detail"]["request_id"], "flow-9")
+
+    # -- service unlock (P3) ---------------------------------------------- #
+    def _credential(self, password, mode=0o400):
+        path = os.path.join(self.tmp.name, "master_password")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(password + "\n")
+        os.chmod(path, mode)
+        return path
+
+    def test_service_unlock_outlives_browser_sessions(self):
+        vault.UNLOCK_CREDENTIAL = self._credential(
+            "correct horse battery staple")
+        self.assertTrue(vault.try_service_unlock())
+        vault._sessions.clear()  # a browser session expiring must not relock
+        self.assertIsNotNone(vault.live_key())
+
+    def test_service_unlock_refuses_a_readable_credential(self):
+        vault.UNLOCK_CREDENTIAL = self._credential(
+            "correct horse battery staple", mode=0o644)
+        self.assertFalse(vault.try_service_unlock())
+        self.assertIsNone(vault._service_key)
+
+    def test_service_unlock_refuses_a_wrong_password(self):
+        vault.UNLOCK_CREDENTIAL = self._credential("not the password")
+        self.assertFalse(vault.try_service_unlock())
+        self.assertIsNone(vault._service_key)
+
+    def test_service_unlock_refuses_a_missing_credential(self):
+        vault.UNLOCK_CREDENTIAL = os.path.join(self.tmp.name, "nope")
+        self.assertFalse(vault.try_service_unlock())
+        self.assertIsNone(vault._service_key)
+
+    def test_service_unlock_audit_never_records_the_password(self):
+        vault.UNLOCK_CREDENTIAL = self._credential(
+            "correct horse battery staple")
+        vault.try_service_unlock()
+        with open(vault.AUDIT_PATH, encoding="utf-8") as f:
+            blob = f.read()
+        self.assertIn("service_unlock", blob)
+        self.assertNotIn("correct horse battery staple", blob)
+
+    def test_shared_socket_mode_and_group(self):
+        vault.INTERNAL_SOCKET_MODE = 0o660
+        vault.INTERNAL_SOCKET_GROUP = str(os.getgid())
+        vault.INTERNAL_TOKEN_MODE = 0o640
+        self._start()
+        mode = os.stat(vault.INTERNAL_SOCKET).st_mode & 0o777
+        self.assertEqual(mode, 0o660)
+        st = os.stat(vault.INTERNAL_SOCKET)
+        self.assertEqual(st.st_gid, os.getgid())
+        token_mode = os.stat(vault.INTERNAL_TOKEN_FILE).st_mode & 0o777
+        self.assertEqual(token_mode, 0o640)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,41 @@
+[Unit]
+Description=vaultgw admin/control server (approvals, mint)
+Documentation=file:/home/admin/.local/share/vaultctl/docs/gateway.md
+After=network.target vaultctl.service
+Requires=vaultctl.service
+
+# The loopback admin/control server (docs/gateway.md §4.2): identity checks,
+# placeholder minting, and the human approval queue. It never returns a secret
+# value. Bound to loopback; binding elsewhere needs VAULTGW_ALLOW_PUBLIC=1.
+#
+# Shares the gateway DB with the proxy unit, so both run as the `vaultgw` user
+# (uid split, P3). The operator's CLI runs in the same group to reach the DB.
+
+[Service]
+Type=simple
+User=vaultgw
+Group=vaultgw
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/vaultgw
+ReadOnlyPaths=/run/vaultctl
+
+Environment="VAULTGW_DB=/var/lib/vaultgw/gateway.db"
+Environment="VAULTGW_PEPPER_FILE=/var/lib/vaultgw/pepper"
+Environment="VAULTGW_CA_DIR=/var/lib/vaultgw/ca"
+Environment="VAULTGW_STORE_SOCKET=/run/vaultctl/internal.sock"
+Environment="VAULTGW_STORE_TOKEN_FILE=/run/vaultctl/internal.token"
+Environment="VAULTGW_ADMIN_HOST=127.0.0.1"
+Environment="VAULTGW_ADMIN_PORT=8790"
+
+ExecStart=/home/admin/.local/share/vaultctl/venv/bin/python -m vaultgw serve
+Restart=on-failure
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

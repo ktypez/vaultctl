@@ -35,6 +35,8 @@ from vaultgw.core import Gateway
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ENTRY = "UPSTREAM_KEY"
 VALUE = "sk-live-xyz"
+DANGER = "DANGER_KEY"
+DANGER_VALUE = "sk-danger-xyz"
 
 
 class _Upstream(BaseHTTPRequestHandler):
@@ -122,6 +124,11 @@ class ProxyIntegrationTests(unittest.TestCase):
         client.post("/api/entries", headers={"X-CSRF-Token": csrf}, json={
             "name": ENTRY, "value": VALUE,
             "host": "127.0.0.1", "tier_min": "agent"})
+        # A human-in-the-loop entry: minting yields an inert placeholder; the
+        # value only flows once the operator approves each use (§7).
+        client.post("/api/entries", headers={"X-CSRF-Token": csrf}, json={
+            "name": DANGER, "value": DANGER_VALUE,
+            "host": "127.0.0.1", "tier_min": "agent", "needs_approval": True})
         vault.start_internal_api()
 
         cls.cfg = make_config(
@@ -196,6 +203,9 @@ class ProxyIntegrationTests(unittest.TestCase):
 
     def setUp(self):
         _Upstream.received = []
+        # Approval rows are keyed by (principal, entry) and a deny is sticky for
+        # its TTL, so start each test with a clean holding area.
+        self.gw.db._exec("DELETE FROM pending")
 
     # -- helpers ----------------------------------------------------------- #
     def _mint(self, entry=ENTRY, principal=None):
@@ -301,6 +311,45 @@ class ProxyIntegrationTests(unittest.TestCase):
         self.assertEqual(subs[0]["entry"], ENTRY)
         blob = json.dumps(rows)
         self.assertNotIn(VALUE, blob)  # the value never reaches the audit log
+
+    # -- human-in-the-loop approvals -------------------------------------- #
+    def test_approval_required_request_is_held_then_allowed(self):
+        ph = self._mint(DANGER)
+        status, data = self._request(
+            "GET", self._url(), identity=self.id_token,
+            headers={"Authorization": f"Bearer {ph}"})
+        self.assertEqual(status, 428)                       # held, not forwarded
+        self.assertEqual(_Upstream.received, [])
+        pending = self.gw.pending_approvals()
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["entry_name"], DANGER)
+
+        status, _ = self.gw.decide_approval(pending[0]["id"], "allow")
+        self.assertEqual(status, 200)
+
+        status, _ = self._request(
+            "GET", self._url(), identity=self.id_token,
+            headers={"Authorization": f"Bearer {ph}"})
+        self.assertEqual(status, 200)
+        self.assertEqual(_Upstream.received[-1]["auth"], f"Bearer {DANGER_VALUE}")
+        self.assertNotIn(DANGER_VALUE, json.dumps(self.gw.db.recent_audit(20)))
+        # single-shot: the approval is consumed, so a third try holds again
+        status, _ = self._request(
+            "GET", self._url(), identity=self.id_token,
+            headers={"Authorization": f"Bearer {ph}"})
+        self.assertEqual(status, 428)
+
+    def test_approval_denied_blocks_the_use(self):
+        ph = self._mint(DANGER)
+        self._request("GET", self._url(), identity=self.id_token,
+                      headers={"Authorization": f"Bearer {ph}"})
+        pending = self.gw.pending_approvals()
+        self.gw.decide_approval(pending[0]["id"], "deny")
+        status, _ = self._request(
+            "GET", self._url(), identity=self.id_token,
+            headers={"Authorization": f"Bearer {ph}"})
+        self.assertEqual(status, 403)
+        self.assertEqual(_Upstream.received, [])
 
 
 if __name__ == "__main__":

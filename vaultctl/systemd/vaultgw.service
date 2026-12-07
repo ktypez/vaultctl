@@ -1,0 +1,50 @@
+[Unit]
+Description=vaultgw forward proxy (agent credentials gateway)
+Documentation=file:/home/admin/.local/share/vaultctl/docs/gateway.md
+After=network.target vaultctl.service
+Requires=vaultctl.service
+
+# The agent-facing forward proxy (docs/gateway.md §7, §11). It is the single
+# enforcement point: it authenticates the caller, pins every placeholder to its
+# entry's host, and substitutes the real value only at the edge.
+#
+# uid split (P3): the gateway runs as its own unprivileged user, `vaultgw`,
+# separate from the store's user. The identity token it presents to the store is
+# only a bearer; the store remains the sole holder of the master key.
+#
+# Pair with vaultctl.service, which shares its internal socket with the
+# `vaultgw` group (VAULT_INTERNAL_SOCKET_MODE=0660, VAULT_INTERNAL_SOCKET_GROUP).
+
+[Service]
+Type=simple
+User=vaultgw
+Group=vaultgw
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+# Gateway state: SQLite DB, HMAC pepper and the MITM CA live here.
+ReadWritePaths=/var/lib/vaultgw
+# The store's internal socket + bearer token (created by vaultctl.service).
+ReadOnlyPaths=/run/vaultctl
+
+Environment="VAULTGW_DB=/var/lib/vaultgw/gateway.db"
+Environment="VAULTGW_PEPPER_FILE=/var/lib/vaultgw/pepper"
+Environment="VAULTGW_CA_DIR=/var/lib/vaultgw/ca"
+Environment="VAULTGW_STORE_SOCKET=/run/vaultctl/internal.sock"
+Environment="VAULTGW_STORE_TOKEN_FILE=/run/vaultctl/internal.token"
+Environment="VAULTGW_AGENT_HOST=127.0.0.1"
+Environment="VAULTGW_AGENT_PORT=8789"
+# Seconds a held request waits for a human decision (docs/gateway.md §7).
+Environment="VAULTGW_APPROVAL_TIMEOUT=180"
+
+ExecStart=/home/admin/.local/share/vaultctl/venv/bin/python -m vaultgw proxy
+Restart=on-failure
+RestartSec=3
+# Logs go to the journal: journalctl -u vaultgw -f  (no values are ever logged).
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

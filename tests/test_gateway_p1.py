@@ -198,11 +198,14 @@ class GatewayTests(unittest.TestCase):
         status, _ = self.gw.mint(principal, "MISSING")
         self.assertEqual(status, 404)
 
-    def test_mint_denied_when_approval_required(self):
+    def test_mint_allowed_when_approval_required(self):
+        # P3: the placeholder is mintable but inert; approval is enforced at
+        # use time by the proxy (see test_gateway_p3).
         self.gw.enroll("t3-agent", tier="agent")
         principal = self.gw.db.principal("t3-agent")
-        status, _ = self.gw.mint(principal, "DANGEROUS")
-        self.assertEqual(status, 403)
+        status, payload = self.gw.mint(principal, "DANGEROUS")
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["needs_approval"])
 
     def test_mint_denied_for_trusted_only_entry(self):
         self.gw.enroll("t3-agent", tier="agent")

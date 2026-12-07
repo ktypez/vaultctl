@@ -79,7 +79,15 @@ class StoreClient:
             raise StoreError(f"entries: HTTP {status}")
         return body.get("entries", [])
 
-    def materialize(self, name: str) -> tuple[int, dict]:
-        """Return ``(status, payload)``; 200 carries the value."""
-        q = urllib.parse.urlencode({"entry": name})
+    def materialize(self, name: str,
+                    request_id: str | None = None) -> tuple[int, dict]:
+        """Return ``(status, payload)``; 200 carries the value.
+
+        ``request_id`` lets the store tag its audit record so both streams can
+        be correlated (§10); it is not a secret.
+        """
+        params = {"entry": name}
+        if request_id:
+            params["request_id"] = request_id
+        q = urllib.parse.urlencode(params)
         return self._request(f"/internal/materialize?{q}")
