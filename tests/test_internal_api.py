@@ -8,6 +8,7 @@ import os
 import socket
 import tempfile
 import unittest
+from unittest import mock
 
 from vaultctl import app as vault
 
@@ -228,7 +229,23 @@ class InternalApiTests(unittest.TestCase):
         self.assertFalse(vault.try_service_unlock())
         self.assertIsNone(vault._service_key)
 
-    def test_service_unlock_refuses_a_wrong_password(self):
+    def test_service_unlock_accepts_a_systemd_credential(self):
+        # systemd delivers LoadCredential= files at mode 0440 inside a private
+        # 0700 tmpfs (with an ACL for the service user only), so the group-read
+        # bit must not be treated as a leak.
+        cred_dir = os.path.join(self.tmp.name, "credentials")
+        os.makedirs(cred_dir)
+        path = os.path.join(cred_dir, "master_password")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("correct horse battery staple\n")
+        os.chmod(path, 0o440)
+        vault.UNLOCK_CREDENTIAL = path
+        with mock.patch.dict(
+                os.environ, {"CREDENTIALS_DIRECTORY": cred_dir}):
+            self.assertTrue(vault.try_service_unlock())
+        self.assertIsNotNone(vault._service_key)
+
+    def test_service_unlock_refuses_a_readable_credential(self):
         vault.UNLOCK_CREDENTIAL = self._credential("not the password")
         self.assertFalse(vault.try_service_unlock())
         self.assertIsNone(vault._service_key)

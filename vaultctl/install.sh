@@ -30,6 +30,14 @@ install_unit "$ROOT/systemd/vaultctl.service"
 # Gateway (needs the `vaultgw` user/group from the uid-split setup).
 HAVE_GW=0
 if id vaultgw >/dev/null 2>&1; then
+  # Shared gateway environment, read by both units (EnvironmentFile=) and by the
+  # `vaultgw-run` helper. Readable by the vaultgw group, not the world.
+  if [ -f "$ROOT/systemd/vaultgw.env" ]; then
+    sudo install -d -m 0755 /etc/vaultctl
+    sudo install -m 0640 -o root -g vaultgw \
+         "$ROOT/systemd/vaultgw.env" /etc/vaultctl/gateway.env
+    echo "installed /etc/vaultctl/gateway.env"
+  fi
   install_unit "$ROOT/systemd/vaultgw.service"
   install_unit "$ROOT/systemd/vaultgw-serve.service"
   HAVE_GW=1

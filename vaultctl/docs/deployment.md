@@ -69,19 +69,20 @@ sudo install -m 0400 /dev/stdin /etc/vaultctl/master_password   # paste, ^D
 ```
 
 Then deploy as usual (`./deploy.sh`). Initialise the gateway as its own user
+with the `vaultgw-run` helper, which loads the same environment the units use
 (the `gateway.db`, HMAC pepper and MITM CA live in `/var/lib/vaultgw`):
 
 ```bash
 ROOT="$HOME/.local/share/vaultctl"
-sudo -u vaultgw -H "$ROOT/venv/bin/python" -m vaultgw init
-sudo -u vaultgw -H "$ROOT/venv/bin/python" -m vaultgw sync
+sudo -u vaultgw -H "$ROOT/vaultgw-run" init
+sudo -u vaultgw -H "$ROOT/vaultgw-run" sync
 ```
 
 Enrollment is the root of trust and needs a real TTY, so run it from your own
 terminal. It prints the `vct_…` identity exactly once:
 
 ```bash
-sudo -u vaultgw -H "$ROOT/venv/bin/python" -m vaultgw enroll <name> --tier agent
+sudo -u vaultgw -H "$ROOT/vaultgw-run" enroll <name> --tier agent
 ```
 
 Operate the approval queue over loopback with the CLI (`vaultctl pending`,

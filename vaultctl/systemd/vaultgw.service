@@ -31,16 +31,9 @@ ReadWritePaths=/var/lib/vaultgw
 # The store's internal socket + bearer token (created by vaultctl.service).
 ReadOnlyPaths=/run/vaultctl
 
-Environment="HOME=/var/lib/vaultgw"
-Environment="VAULTGW_DB=/var/lib/vaultgw/gateway.db"
-Environment="VAULTGW_PEPPER_FILE=/var/lib/vaultgw/pepper"
-Environment="VAULTGW_CA_DIR=/var/lib/vaultgw/ca"
-Environment="VAULTGW_STORE_SOCKET=/run/vaultctl/internal.sock"
-Environment="VAULTGW_STORE_TOKEN_FILE=/run/vaultctl/internal.token"
-Environment="VAULTGW_AGENT_HOST=127.0.0.1"
-Environment="VAULTGW_AGENT_PORT=8789"
-# Seconds a held request waits for a human decision (docs/gateway.md §7).
-Environment="VAULTGW_APPROVAL_TIMEOUT=180"
+# Paths and ports shared with the operator CLI; no secrets
+# (installed from vaultgw.env by install.sh, docs/gateway.md §15).
+EnvironmentFile=/etc/vaultctl/gateway.env
 
 ExecStart=/home/admin/.local/share/vaultctl/venv/bin/python -m vaultgw proxy
 Restart=on-failure

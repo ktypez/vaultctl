@@ -18,6 +18,11 @@ rsync -a --delete \
   --exclude 'cli/vaultctl' \
   "$SRC/" "$DST/"
 
+# `rsync -a` mirrors the source directory mode, and a mode change resets the
+# POSIX ACL mask. Keep the service root group-traversable so supplementary
+# readers (the gateway user) can still reach their code after a deploy.
+chmod g+rx "$DST" 2>/dev/null || true
+
 # The gateway is a sibling package at the repo root; ship it into the service
 # root so `python -m vaultgw` (the systemd units' ExecStart) resolves.
 if [ -d "$REPO/vaultgw" ]; then
