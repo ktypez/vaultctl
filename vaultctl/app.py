@@ -718,12 +718,27 @@ def api_lock():
 @app.get("/api/status")
 def api_status():
     _t, s = get_session()
-    return jsonify({"initialized": vault_exists(), "unlocked": s is not None})
+    if s is not None:
+        # Re-hand the session's CSRF token to a browser that reloaded (or opened
+        # a new tab) with a still-valid cookie but no in-memory token. The token
+        # is useless without the HttpOnly session cookie, and cross-origin
+        # readers cannot see this response, so exposing it here is safe.
+        return jsonify({"initialized": vault_exists(), "unlocked": True,
+                        "csrf": s["csrf"]})
+    return jsonify({"initialized": vault_exists(), "unlocked": False})
 
 
 # --------------------------------------------------------------------------- #
 # Routes: entries
 # --------------------------------------------------------------------------- #
+def entry_meta(entry: dict) -> dict:
+    """Non-secret gateway metadata for one entry (see docs/gateway.md §5)."""
+    return {
+        "host": entry.get("host"),
+        "tier_min": entry.get("tier_min"),
+        "needs_approval": bool(entry.get("needs_approval", False)),
+    }
+
 @app.get("/api/entries")
 def list_entries():
     _t, s, err = require_auth()
@@ -732,8 +747,9 @@ def list_entries():
         return err
     vault = load_vault()
     names = sorted(vault["entries"].keys())
+    meta = {name: entry_meta(vault["entries"][name]) for name in names}
     audit("list", "*", "allow", "ok", {"count": len(names)})
-    return jsonify({"entries": names})
+    return jsonify({"entries": names, "meta": meta})
 
 
 @app.get("/api/entries/<name>")
@@ -789,6 +805,45 @@ def put_entry():
     save_vault(vault)
     audit("set", name, "allow", "ok", {"created": created})
     return jsonify({"ok": True, "name": name})
+
+
+@app.patch("/api/entries/<name>")
+def patch_entry(name):
+    """Update only an entry's gateway metadata, leaving its value untouched.
+
+    Unlike ``POST /api/entries`` this does not require the secret value, so the
+    UI can toggle host-pinning / tier / approval without re-sending (or even
+    re-revealing) the credential. Present fields are applied: a non-empty
+    ``host``/``tier_min`` sets it, an empty one clears it, and an explicit
+    ``needs_approval`` sets or clears the flag.
+    """
+    _t, s, err = auth()
+    if err:
+        audit("meta", name, "deny", "auth")
+        return err
+    vault = load_vault()
+    entry = vault["entries"].get(name)
+    if not entry:
+        audit("meta", name, "deny", "not_found")
+        return jsonify({"error": "not found"}), 404
+    data = request.json or {}
+    for field in ("host", "tier_min"):
+        if field in data:
+            val = data[field]
+            val = val.strip() if isinstance(val, str) else ""
+            if val:
+                entry[field] = val
+            else:
+                entry.pop(field, None)
+    if "needs_approval" in data:
+        if data["needs_approval"]:
+            entry["needs_approval"] = True
+        else:
+            entry.pop("needs_approval", None)
+    vault["entries"][name] = entry
+    save_vault(vault)
+    audit("meta", name, "allow", "ok")
+    return jsonify({"ok": True, "name": name, **entry_meta(entry)})
 
 
 @app.delete("/api/entries/<name>")
@@ -852,7 +907,14 @@ def change_password():
     for k, e in vault["entries"].items():
         plain = decrypt(s["key"], bytes.fromhex(e["nonce"]), bytes.fromhex(e["ct"]))
         nn, nctk = encrypt(new_key, plain)
-        new_entries[k] = {"nonce": nn.hex(), "ct": nctk.hex()}
+        entry = {"nonce": nn.hex(), "ct": nctk.hex()}
+        # Re-encryption must not drop the non-secret gateway metadata that sits
+        # beside the ciphertext (§5): host pin, minimum tier and the approval
+        # flag are orthogonal to the key and would otherwise be silently lost.
+        for field in ("host", "tier_min", "needs_approval"):
+            if field in e:
+                entry[field] = e[field]
+        new_entries[k] = entry
 
     save_vault({
         "version": 1,

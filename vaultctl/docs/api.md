@@ -8,13 +8,14 @@ cookie-based (`sid`).
 
 | Method | Path | Auth | Purpose |
 | ------ | ---- | ---- | ------- |
-| GET | `/api/status` | none | `{initialized, unlocked}` |
+| GET | `/api/status` | none | `{initialized, unlocked, csrf?}` (csrf present when unlocked) |
 | POST | `/api/setup` | none | first-time init `{password, confirm}` |
 | POST | `/api/unlock` | none | open session `{password, remember?}` → `{ok, csrf}` |
 | POST | `/api/lock` | session + CSRF | close session |
-| GET | `/api/entries` | session | list entry names |
+| GET | `/api/entries` | session | list `{entries: [name], meta: {name: {host, tier_min, needs_approval}}}` |
 | GET | `/api/entries/<name>` | session | read one value `{name, value}` |
 | POST | `/api/entries` | session + CSRF | create/update `{name, value, host?, tier_min?, needs_approval?}` |
+| PATCH | `/api/entries/<name>` | session + CSRF | update metadata only `{host?, tier_min?, needs_approval?}` |
 | DELETE | `/api/entries/<name>` | session + CSRF | remove one |
 | POST | `/api/change-password` | session + CSRF | rotate master pw |
 | GET | `/api/audit?n=N` | session | last N audit records |
@@ -26,6 +27,12 @@ cookie-based (`sid`).
 across updates unless explicitly overwritten, and drive the credentials
 gateway's host-pinning and tier policy (see [Credentials gateway](gateway.md)).
 They are metadata only — never returned by the internal metadata route.
+
+`PATCH /api/entries/<name>` edits only that metadata without re-sending the
+secret: a non-empty `host`/`tier_min` sets it, an empty string clears it, and an
+explicit `needs_approval` sets or clears the flag. It returns the resulting
+`{ok, name, host, tier_min, needs_approval}`. Password rotation preserves this
+metadata.
 
 ## Internal surface (gateway only)
 
@@ -69,7 +76,7 @@ the audit log.
 }
 ```
 
-`action` ∈ {setup, unlock, lock, list, get, set, delete, materialize}.
+`action` ∈ {setup, unlock, lock, list, get, set, meta, delete, materialize}.
 `decision` ∈ {allow, deny}. `reason` ∈ {ok, locked, not_found,
 decrypt_failed, bad_password, auth, created, out_of_scope, bad_request, …}.
 Secret values are **never** included.

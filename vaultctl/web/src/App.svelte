@@ -1,506 +1,262 @@
 <script>
   import { onMount } from 'svelte';
-  import { fade, fly, scale } from 'svelte/transition';
-  import { flip } from 'svelte/animate';
-  import { quintOut, cubicOut } from 'svelte/easing';
-  import Scenery from '@mcky/ui/scenery';
-  import { onV6ModeChange, toggleV6Mode } from '@mcky/ui/theme';
-  import { api, getCsrf, setCsrf, clearCsrf } from './lib/api.js';
+  import Icon from './components/Icon.svelte';
+  import Toasts from './components/Toasts.svelte';
+  import Unlock from './views/Unlock.svelte';
+  import Entries from './views/Entries.svelte';
+  import Approvals from './views/Approvals.svelte';
+  import Principals from './views/Principals.svelte';
+  import Activity from './views/Activity.svelte';
+  import Settings from './views/Settings.svelte';
+  import {
+    store, gateway,
+    setCsrf, clearCsrf, getCsrf,
+    getGatewayToken, setGatewayToken, clearGatewayToken,
+  } from './lib/api.js';
+  import { initialTheme, applyTheme, saveTheme } from './lib/theme.js';
 
-  let mode = $state('light');
-  let initialized = $state(false);
-  let unlocked = $state(false);
+  // ── theme ────────────────────────────────────────────────────────────────
+  let theme = $state(initialTheme());
+  function toggleTheme() {
+    theme = theme === 'dark' ? 'light' : 'dark';
+    applyTheme(theme);
+    saveTheme(theme);
+  }
+
+  // ── boot / auth ──────────────────────────────────────────────────────────
+  let booting = $state(true);
+  let initialized = $state(true);
+  let authed = $state(false);
   let route = $state('vault');
 
   let entries = $state([]);
-  let revealed = $state({});
-  let values = $state({});
-  let search = $state('');
-
-  let toast = $state({ msg: '', kind: '', visible: false });
-  let toastTimer;
-
-  // auth forms
-  let showSetupPw = $state(false);
-  let showSetupPw2 = $state(false);
-  let setupPw = $state('');
-  let setupPw2 = $state('');
-  let setupErr = $state('');
-
-  let showUnlockPw = $state(false);
-  let unlockPw = $state('');
-  let unlockErr = $state('');
-
-  // add modal
-  let addModalOpen = $state(false);
-  let newName = $state('');
-  let newValue = $state('');
-
-  const NAME_RE = /^[A-Za-z0-9_.\-]+$/;
-  const NAME_MAX = 128;
-  function validName(name) {
-    return name.length >= 1 && name.length <= NAME_MAX && NAME_RE.test(name);
-  }
-
-  // settings
-  let showCpCur = $state(false);
-  let showCpNew = $state(false);
-  let showCpNew2 = $state(false);
-  let cpCur = $state('');
-  let cpNew = $state('');
-  let cpNew2 = $state('');
-  let audit = $state([]);
-
+  let meta = $state({});
   let loadingEntries = $state(false);
 
-  function showToast(msg, kind = '') {
-    toast = { msg, kind, visible: true };
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => {
-      toast = { ...toast, visible: false };
-    }, 2600);
-  }
+  // ── gateway connection ───────────────────────────────────────────────────
+  let gwToken = $state(getGatewayToken());
+  let gwPrincipal = $state(null);
+  let gwHealth = $state(null);
+  let gwConnecting = $state(false);
+  let pendingCount = $state(0);
 
-  function toggleTheme() {
-    // The shared helper persists `mcky-v6-mode` and paints data-v6-mode on <html>.
-    // onV6ModeChange below keeps this label and the scenery in sync.
-    toggleV6Mode();
+  // ── toasts ───────────────────────────────────────────────────────────────
+  let toasts = $state([]);
+  let toastSeq = 0;
+  function toast(msg, kind = 'info') {
+    const id = ++toastSeq;
+    toasts = [...toasts, { id, msg, kind }];
+    setTimeout(() => dismiss(id), kind === 'err' ? 6000 : 3200);
   }
+  function dismiss(id) { toasts = toasts.filter((t) => t.id !== id); }
 
-  function syncRoute() {
-    route = (typeof location !== 'undefined' && location.hash === '#/settings') ? 'settings' : 'vault';
-    if (unlocked && route === 'settings') loadAudit();
-  }
+  // ── mobile nav ───────────────────────────────────────────────────────────
+  let navOpen = $state(false);
 
-  async function refreshStatus() {
-    const s = await api('/api/status');
-    if (s.data) {
-      initialized = !!s.data.initialized;
-      unlocked = !!s.data.unlocked;
-    }
-  }
-
-  async function refreshEntries() {
+  async function loadEntries() {
     loadingEntries = true;
-    const res = await api('/api/entries');
-    entries = (res.data && res.data.entries) || [];
+    const res = await store.entries();
     loadingEntries = false;
-  }
-
-  async function doSetup() {
-    setupErr = '';
-    if (setupPw.length < 8) { setupErr = 'Password must be at least 8 characters'; return; }
-    if (setupPw !== setupPw2) { setupErr = 'Passwords do not match'; return; }
-    const r = await api('/api/setup', 'POST', { password: setupPw, confirm: setupPw2 });
-    if (r.ok) {
-      if (r.data && r.data.csrf) setCsrf(r.data.csrf);
-      initialized = true;
-      unlocked = true;
-      setupPw = ''; setupPw2 = '';
-      await refreshEntries();
-      showToast('Vault created', 'ok');
+    if (res.status === 401 || res.status === 403) { forceLock(); return; }
+    if (res.ok) {
+      entries = res.data.entries || [];
+      meta = res.data.meta || {};
     } else {
-      setupErr = (r.data && r.data.error) || 'error';
+      toast(res.data?.error || 'Could not load entries', 'err');
     }
   }
 
-  async function doUnlock() {
-    unlockErr = '';
-    const r = await api('/api/unlock', 'POST', { password: unlockPw });
-    if (r.ok) {
-      if (r.data && r.data.csrf) setCsrf(r.data.csrf);
-      unlocked = true;
-      unlockPw = '';
-      await refreshEntries();
-      showToast('Unlocked', 'ok');
-    } else {
-      unlockErr = (r.data && r.data.error) || 'error';
-    }
+  function onAuthed(csrf, isSetup) {
+    setCsrf(csrf);
+    authed = true;
+    booting = false;
+    toast(isSetup ? 'Vault created' : 'Unlocked', 'ok');
+    loadEntries();
   }
 
-  async function doLock() {
-    await api('/api/lock', 'POST');
+  // Local reset when the session is gone or the user locks.
+  function forceLock() {
     clearCsrf();
-    unlocked = false;
-    revealed = {};
-    values = {};
+    authed = false;
     entries = [];
-    audit = [];
-    if (location.hash === '#/settings') location.hash = '';
-    showToast('Locked', 'ok');
+    meta = {};
+    pendingCount = 0;
+    route = 'vault';
   }
 
-  let filtered = $derived.by(() => {
-    const q = search.trim().toLowerCase();
-    if (!q) return entries;
-    return entries.filter((name) => {
-      if (name.toLowerCase().includes(q)) return true;
-      if (revealed[name] && (values[name] || '').toLowerCase().includes(q)) return true;
-      return false;
-    });
+  async function lock() {
+    await store.lock();
+    forceLock();
+    toast('Locked', 'ok');
+  }
+
+  // ── gateway connection helpers ───────────────────────────────────────────
+  async function refreshGateway() {
+    const h = await gateway.health();
+    if (h.ok) gwHealth = h.data;
+    const res = await gateway.whoami();
+    if (res.status === 401 || res.status === 403) { disconnectGateway(false); return; }
+    if (res.ok) gwPrincipal = res.data;
+  }
+
+  async function connectGateway(token) {
+    gwConnecting = true;
+    setGatewayToken(token);
+    gwToken = getGatewayToken();
+    const res = await gateway.whoami();
+    gwConnecting = false;
+    if (res.status === 401 || !res.ok) {
+      clearGatewayToken();
+      gwToken = null;
+      gwPrincipal = null;
+      return 'Token rejected — check it is a current vct_… identity token.';
+    }
+    if (res.data.tier !== 'trusted') {
+      clearGatewayToken();
+      gwToken = null;
+      gwPrincipal = null;
+      return `That identity is tier “${res.data.tier}”; approvals need a trusted token.`;
+    }
+    gwPrincipal = res.data;
+    await refreshGateway();
+    return null;
+  }
+
+  function disconnectGateway(notify = true) {
+    clearGatewayToken();
+    gwToken = null;
+    gwPrincipal = null;
+    pendingCount = 0;
+    if (notify) toast('Disconnected from gateway', 'info');
+  }
+
+  // ── bootstrap ────────────────────────────────────────────────────────────
+  onMount(async () => {
+    applyTheme(theme);
+    const res = await store.status();
+    initialized = res.ok ? !!res.data.initialized : true;
+    authed = res.ok ? !!res.data.unlocked : false;
+    // A still-valid session re-hands its CSRF token so a reload keeps working.
+    if (authed && res.data?.csrf) setCsrf(res.data.csrf);
+    booting = false;
+    if (authed) {
+      await loadEntries();
+      if (gwToken) await connectGateway(gwToken);
+    }
   });
 
-  async function toggleReveal(name) {
-    if (revealed[name]) {
-      revealed = { ...revealed, [name]: false };
-      return;
+  const NAV = [
+    { id: 'vault', label: 'Vault', icon: 'key', group: 'Store' },
+    { id: 'approvals', label: 'Approvals', icon: 'inbox', group: 'Gateway', gw: true },
+    { id: 'principals', label: 'Principals', icon: 'users', group: 'Gateway', gw: true },
+    { id: 'activity', label: 'Activity', icon: 'activity', group: 'System' },
+    { id: 'settings', label: 'Settings', icon: 'settings', group: 'System' },
+  ];
+
+  // Group nav entries without losing order.
+  const navGroups = $derived.by(() => {
+    const out = [];
+    for (const item of NAV) {
+      let g = out.find((x) => x.name === item.group);
+      if (!g) { g = { name: item.group, items: [] }; out.push(g); }
+      g.items.push(item);
     }
-    const r = await api('/api/entries/' + encodeURIComponent(name));
-    if (r.ok) {
-      values = { ...values, [name]: r.data.value };
-      revealed = { ...revealed, [name]: true };
-    } else {
-      showToast((r.data && r.data.error) || 'error', 'err');
-    }
-  }
-
-  async function copyValue(name) {
-    const value = values[name];
-    if (!value) return;
-    try {
-      if (navigator.clipboard && window.isSecureContext) {
-        await navigator.clipboard.writeText(value);
-      } else {
-        const ta = document.createElement('textarea');
-        ta.value = value;
-        ta.setAttribute('readonly', '');
-        ta.style.position = 'absolute';
-        ta.style.left = '-9999px';
-        ta.style.top = '0';
-        document.body.appendChild(ta);
-        ta.focus();
-        ta.select();
-        ta.setSelectionRange(0, value.length);
-        const ok = document.execCommand('copy');
-        document.body.removeChild(ta);
-        if (!ok) throw new Error('execCommand returned false');
-      }
-      showToast('copied to clipboard', 'ok');
-    } catch (e) {
-      // Last resort: let the user copy manually
-      try { window.prompt('Copy this value:', value); } catch (_) { /* ignore */ }
-      showToast('copy failed — value shown for manual copy', 'err');
-    }
-  }
-
-  async function deleteEntry(name) {
-    if (!confirm("Delete entry '" + name + "'?")) return;
-    const r = await api('/api/entries/' + encodeURIComponent(name), 'DELETE');
-    if (r.ok) {
-      const nr = { ...revealed }; delete nr[name]; revealed = nr;
-      const nv = { ...values }; delete nv[name]; values = nv;
-      showToast('deleted', 'ok');
-      await refreshEntries();
-    } else {
-      showToast((r.data && r.data.error) || 'error', 'err');
-    }
-  }
-
-  async function saveEntry() {
-    const name = newName.trim();
-    if (!validName(name)) { showToast('Name must be letters, numbers, . - _ (1-128 chars)', 'err'); return; }
-    if (newValue === '') { showToast('Value is required', 'err'); return; }
-    const csrf = getCsrf();
-    if (!csrf) {
-      showToast('Session expired — please unlock again', 'err');
-      return;
-    }
-    const r = await api('/api/entries', 'POST', { name, value: newValue });
-    if (r.ok) {
-      addModalOpen = false;
-      newName = '';
-      newValue = '';
-      showToast('Saved', 'ok');
-      await refreshEntries();
-    } else {
-      showToast((r.data && r.data.error) || 'error', 'err');
-    }
-  }
-
-  async function changePassword() {
-    if (cpNew !== cpNew2) { showToast('New passwords do not match', 'err'); return; }
-    const r = await api('/api/change-password', 'POST', { current: cpCur, new: cpNew, confirm: cpNew2 });
-    if (r.ok) {
-      cpCur = ''; cpNew = ''; cpNew2 = '';
-      showToast('Password changed', 'ok');
-    } else {
-      showToast((r.data && r.data.error) || 'error', 'err');
-    }
-  }
-
-  async function loadAudit() {
-    const r = await api('/api/audit?n=100');
-    if (r.ok) audit = (r.data && r.data.entries) || [];
-    else showToast((r.data && r.data.error) || 'error', 'err');
-  }
-
-  onMount(() => {
-    mode = document.documentElement.dataset.v6Mode === 'dark' ? 'dark' : 'light';
-    const stopModeWatch = onV6ModeChange((next) => { mode = next; });
-
-    syncRoute();
-    window.addEventListener('hashchange', syncRoute);
-
-    void (async () => {
-      await refreshStatus();
-      if (unlocked) await refreshEntries();
-    })();
-
-    return () => {
-      stopModeWatch();
-      window.removeEventListener('hashchange', syncRoute);
-      clearTimeout(toastTimer);
-    };
+    return out;
   });
+
+  const TITLES = {
+    vault: 'Vault', approvals: 'Approvals', principals: 'Principals',
+    activity: 'Activity', settings: 'Settings',
+  };
 </script>
 
-<Scenery />
-<div class="desk mcky-v6-scenery-content">
-  <div class="shell">
-    <header class="topbar">
-      <div class="inner">
-        <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
-        <div class="brand">
-          <span class="seal">V</span>
-          <div class="name">vaultctl <span class="jp">web</span></div>
-        </div>
-        <div class="actions">
-          {#if initialized}
-            <span class="status {unlocked ? 'ok' : 'warn'}">
-              <span class="dot"></span>{unlocked ? 'Unlocked' : 'Locked'}
-            </span>
-          {/if}
-          <button
-            class="ghost"
-            onclick={toggleTheme}
-            aria-label={mode === 'dark' ? 'เปลี่ยนเป็นโหมดกลางวัน' : 'เปลี่ยนเป็นโหมดกลางคืน'}
-            title={mode === 'dark' ? 'โหมดกลางวัน' : 'โหมดกลางคืน'}
-          >{mode === 'dark' ? 'Light' : 'Dark'}</button>
-          {#if unlocked}
-            <a class="ghost" href="#/settings">Settings</a>
-            <button class="ghost danger" onclick={doLock}>Lock</button>
-          {/if}
+{#if booting}
+  <div class="center" style="min-height:100vh"><span class="spin"></span></div>
+{:else if !authed}
+  <Unlock {initialized} onsuccess={onAuthed} />
+  <Toasts {toasts} ondismiss={dismiss} />
+{:else}
+  <div class="app">
+    {#if navOpen}<button class="scrim" aria-label="Close navigation" onclick={() => (navOpen = false)}></button>{/if}
+
+    <aside class="sidebar" class:open={navOpen}>
+      <div class="brand">
+        <div class="brand-mark">V</div>
+        <div>
+          <div class="brand-name">vaultctl</div>
+          <div class="brand-sub">credentials console</div>
         </div>
       </div>
-    </header>
 
-    <main>
-      {#if !initialized}
-        <section class="auth auth-setup" transition:fade={{ duration: 200 }}>
-          <div class="auth-floater floater-one">PRIVATE / LOCAL</div>
-          <div class="auth-floater floater-two">✳ AES-256</div>
-          <div class="card auth-card">
-            <div class="auth-stamp"><span>V</span><i>✳</i></div>
-            <div class="eyebrow"><span class="eyebrow-mark">✳</span> YOUR PRIVATE KEYRING</div>
-            <h2>Create your vault</h2>
-            <svg class="squiggle auth-squiggle" viewBox="0 0 148 8" aria-hidden="true"><path d="M2 5c10-5 16-5 26 0s16 5 26 0 16-5 26 0 16 5 26 0 16-5 26 0 12 4 14 2" /></svg>
-            <p class="sub">Choose a strong master password. It is never stored — lose it and the data is unrecoverable.</p>
-            <div class="field">
-              <label for="setupPw">Master password</label>
-              <div class="wrap">
-                <input id="setupPw" type={showSetupPw ? 'text' : 'password'} bind:value={setupPw} class="input" autocomplete="new-password" placeholder="at least 8 characters" />
-                <button type="button" class="pw" onclick={() => (showSetupPw = !showSetupPw)}>{showSetupPw ? 'hide' : 'show'}</button>
-              </div>
-            </div>
-            <div class="field">
-              <label for="setupPw2">Confirm password</label>
-              <div class="wrap">
-                <input id="setupPw2" type={showSetupPw2 ? 'text' : 'password'} bind:value={setupPw2} class="input" autocomplete="new-password" placeholder="repeat password" />
-                <button type="button" class="pw" onclick={() => (showSetupPw2 = !showSetupPw2)}>{showSetupPw2 ? 'hide' : 'show'}</button>
-              </div>
-            </div>
-            <button class="btn cta" onclick={doSetup}>Create vault</button>
-            {#if setupErr}<div class="err">{setupErr}</div>{/if}
-          </div>
-        </section>
-
-      {:else if !unlocked}
-        <section class="auth auth-unlock" transition:fade={{ duration: 200 }}>
-          <div class="auth-floater floater-one">PRIVATE / LOCAL</div>
-          <div class="auth-floater floater-two">✳ AES-256</div>
-          <div class="card auth-card">
-            <div class="auth-stamp"><span>V</span><i>✳</i></div>
-            <div class="eyebrow"><span class="eyebrow-mark">✳</span> SECURE ACCESS / MASTER KEY</div>
-            <h2>Open your vault</h2>
-            <svg class="squiggle auth-squiggle" viewBox="0 0 148 8" aria-hidden="true"><path d="M2 5c10-5 16-5 26 0s16 5 26 0 16-5 26 0 16 5 26 0 16-5 26 0 12 4 14 2" /></svg>
-            <p class="sub">Enter your master password to access your credentials.</p>
-            <div class="field">
-              <label for="unlockPw">Master password</label>
-              <div class="wrap">
-                <input id="unlockPw" type={showUnlockPw ? 'text' : 'password'} bind:value={unlockPw} class="input" autocomplete="current-password" placeholder="master password" onkeydown={(e) => { if (e.key === 'Enter') doUnlock(); }} />
-                <button type="button" class="pw" onclick={() => (showUnlockPw = !showUnlockPw)}>{showUnlockPw ? 'hide' : 'show'}</button>
-              </div>
-            </div>
-            <button class="btn cta" onclick={doUnlock}>Unlock</button>
-            {#if unlockErr}<div class="err">{unlockErr}</div>{/if}
-          </div>
-        </section>
-
-      {:else if route === 'settings'}
-        <section class="page" transition:fade={{ duration: 200 }}>
-          <div class="settings-page">
-            <div class="page-heading settings-heading"><div class="heading-copy"><div class="eyebrow"><span class="eyebrow-mark">✳</span> VAULT CONFIGURATION</div><div class="title-line"><h1>Settings</h1><span class="count-sticker"><strong>SEC</strong><span>control</span></span></div><svg class="squiggle" viewBox="0 0 148 8" aria-hidden="true"><path d="M2 5c10-5 16-5 26 0s16 5 26 0 16-5 26 0 16-5 26 0 16-5 26 0 12 4 14 2" /></svg></div></div>
-            <div class="settings-card">
-            <h2>Vault settings</h2>
-            <p class="sub">Manage your vault configuration and audit history.</p>
-
-            <div class="section">
-              <div class="label">Change master password</div>
-              <div class="field">
-                <label for="cpCur">Current password</label>
-                <div class="wrap">
-                  <input id="cpCur" type={showCpCur ? 'text' : 'password'} bind:value={cpCur} class="input" placeholder="current password" />
-                  <button type="button" class="pw" onclick={() => (showCpCur = !showCpCur)}>{showCpCur ? 'hide' : 'show'}</button>
-                </div>
-              </div>
-              <div class="field">
-                <label for="cpNew">New password</label>
-                <div class="wrap">
-                  <input id="cpNew" type={showCpNew ? 'text' : 'password'} bind:value={cpNew} class="input" placeholder="new password" />
-                  <button type="button" class="pw" onclick={() => (showCpNew = !showCpNew)}>{showCpNew ? 'hide' : 'show'}</button>
-                </div>
-              </div>
-              <div class="field">
-                <label for="cpNew2">Confirm new</label>
-                <div class="wrap">
-                  <input id="cpNew2" type={showCpNew2 ? 'text' : 'password'} bind:value={cpNew2} class="input" placeholder="confirm" />
-                  <button type="button" class="pw" onclick={() => (showCpNew2 = !showCpNew2)}>{showCpNew2 ? 'hide' : 'show'}</button>
-                </div>
-              </div>
-              <button class="btn cta" onclick={changePassword} style="width:100%">Change password</button>
-            </div>
-
-            <div class="section">
-              <div class="label">Session</div>
-              <p class="muted">Sessions persist across restarts. Tick "Remember me" on the unlock screen to stay signed in for 30 days.</p>
-              <button class="btn danger" onclick={doLock} style="width:100%">Lock vault</button>
-            </div>
-
-            <div class="section">
-              <div class="label">Audit log (last 100)</div>
-              <div class="entries">
-                {#each audit as a (a.ts + (a.name || '') + (a.action || ''))}
-                  <div class="row" in:fly={{ y: 6, duration: 180 }}>
-                    <div class="time">{a.ts}</div>
-                    <div class="desc">{a.action} {a.name ? '· ' + a.name : ''} <span class="decision">— {a.decision}{a.reason ? ' (' + a.reason + ')' : ''}</span></div>
-                  </div>
-                {/each}
-                {#if audit.length === 0}
-                  <div class="empty"><div class="ico">📜</div><p>No audit entries.</p></div>
-                {/if}
-              </div>
-            </div>
-
-            <div style="margin-top:18px"><a class="btn ghost" href="#/">← Back to vault</a></div>
-            </div>
-          </div>
-        </section>
-
-      {:else}
-        <section class="page vault-page" transition:fade={{ duration: 200 }}>
-          <div class="page-heading">
-            <div class="heading-copy">
-              <div class="eyebrow"><span class="eyebrow-mark">✳</span> PRIVATE CREDENTIALS / LOCAL VAULT</div>
-              <div class="title-line">
-                <h1>Keys to the vault</h1>
-                <span class="count-sticker"><strong>{entries.length}</strong><span>entries</span></span>
-              </div>
-              <svg class="squiggle" viewBox="0 0 148 8" aria-hidden="true"><path d="M2 5c10-5 16-5 26 0s16 5 26 0 16-5 26 0 16 5 26 0 16-5 26 0 12 4 14 2" /></svg>
-              <p class="heading-sub">Encrypted credentials, kept in one quiet place.</p>
-            </div>
-            <button class="btn cta add-button" onclick={() => (addModalOpen = true)}><span class="plus">＋</span> Add entry</button>
-          </div>
-
-          <div class="vault-summary" aria-label="Vault summary">
-            <div class="summary-cell"><span class="summary-label">Stored entries</span><strong>{entries.length}</strong></div>
-            <span class="summary-divider"></span>
-            <div class="summary-cell"><span class="summary-label">Visible now</span><strong>{Object.values(revealed).filter(Boolean).length}</strong></div>
-            <span class="summary-divider"></span>
-            <div class="summary-cell encryption"><span class="summary-label">Storage</span><strong><span class="live-dot"></span> AES-256 / ENCRYPTED</strong></div>
-          </div>
-
-          <div class="vault-workspace">
-            <div class="vault-main">
-              <div class="toolbar">
-                <div class="search">
-                  <span class="search-mark" aria-hidden="true">⌕</span>
-                  <input type="text" bind:value={search} class="input" placeholder="Search entries..." autocomplete="off" aria-label="Search entries" />
-                  {#if search}<button class="clear" onclick={() => (search = '')} aria-label="Clear search">✕</button>{/if}
-                </div>
-                <div class="count">SHOWING <strong>{filtered.length}</strong> / {entries.length}</div>
-              </div>
-
-              <div class="list">
-                <div class="list-head"><span>ENTRY / KEY</span><span>SECRET VALUE</span><span>ACTIONS</span></div>
-                {#each filtered as name, i (name)}
-                  <div class="row" animate:flip={{ duration: 250 }} in:fly={{ y: 8, duration: 200, delay: i * 20 }} out:fade={{ duration: 120 }}>
-                    <div class="cell">
-                      <span class="key-mark" aria-hidden="true">K</span>
-                      <div class="key-copy"><div class="name">{name}</div><div class="entry-meta">SECRET <span>·</span> ENCRYPTED</div></div>
-                    </div>
-                    <div class="value-cell"><div class="value {revealed[name] ? 'show' : ''}">{revealed[name] ? (values[name] ?? '••••••••') : '••••••••••••••••'}</div></div>
-                    <div class="actions">
-                      <button class="icon" title={revealed[name] ? 'hide' : 'reveal'} aria-label={revealed[name] ? 'Hide secret' : 'Reveal secret'} onclick={() => toggleReveal(name)}>{revealed[name] ? '◉' : '◎'}</button>
-                      <button class="icon" title="copy" aria-label="Copy secret" disabled={!revealed[name]} onclick={() => copyValue(name)}>⧉</button>
-                      <button class="icon danger" title="delete" aria-label="Delete entry" onclick={() => deleteEntry(name)}>×</button>
-                    </div>
-                  </div>
-                {/each}
-              </div>
-
-              {#if entries.length === 0 || (search.trim() && filtered.length === 0)}
-                <div class="empty">
-                  <div class="empty-sticker">✳</div>
-                  <strong>{search.trim() && filtered.length === 0 ? 'No matching entries' : 'The vault is still empty'}</strong>
-                  <p>{search.trim() && filtered.length === 0 ? 'Try a different key name.' : 'Add your first credential to start the collection.'}</p>
-                  {#if entries.length === 0}<button class="btn line-button" onclick={() => (addModalOpen = true)}>＋ Add first entry</button>{/if}
-                </div>
+      <nav class="nav">
+        {#each navGroups as group (group.name)}
+          <div class="nav-group">{group.name}</div>
+          {#each group.items as item (item.id)}
+            <button class="nav-item" class:active={route === item.id}
+              onclick={() => { route = item.id; navOpen = false; }}>
+              <Icon name={item.icon} class="icon" />
+              <span>{item.label}</span>
+              {#if item.gw && !gwPrincipal}
+                <span class="count" title="Not connected">!</span>
+              {:else if item.id === 'vault'}
+                <span class="count">{entries.length}</span>
+              {:else if item.id === 'approvals' && gwPrincipal && pendingCount > 0}
+                <span class="count">{pendingCount}</span>
               {/if}
-            </div>
+            </button>
+          {/each}
+        {/each}
+      </nav>
 
-            <aside class="vault-aside">
-              <div class="aside-card vault-sticker">
-                <div class="aside-topline"><span>VAULT STATUS</span><span class="aside-star">✳</span></div>
-                <div class="seal-graphic" aria-hidden="true"><span>V</span><i></i></div>
-                <h2>Locked by design.</h2>
-                <p>Secrets stay masked until you choose to reveal them. Lock the vault when you’re finished.</p>
-                <div class="aside-rule"></div>
-                <div class="aside-fact"><span>ENCRYPTION</span><strong>AES-256</strong></div>
-                <div class="aside-fact"><span>SESSION</span><strong>{unlocked ? 'UNLOCKED' : 'LOCKED'}</strong></div>
-              </div>
-              <div class="aside-note"><span class="note-pin">✳</span><span>Keep your master password safe. It cannot be recovered.</span></div>
-            </aside>
-          </div>
-        </section>
-      {/if}
-    </main>
-  </div>
-</div>
-
-{#if addModalOpen}
-  <div class="modal">
-    <div class="backdrop" role="button" tabindex="0" onclick={() => (addModalOpen = false)} onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') addModalOpen = false; }} transition:fade={{ duration: 150 }}></div>
-    <div class="card modal-card" transition:scale={{ duration: 200, start: 0.96, opacity: 0 }}>
-      <div class="vault-head">
-        <div class="title">Add / update entry</div>
-        <button class="icon" onclick={() => (addModalOpen = false)} title="close">✕</button>
-      </div>
-      <div class="body">
-        <div class="field">
-          <label for="newName">Name</label>
-          <input id="newName" type="text" bind:value={newName} class="input mono" placeholder="e.g. github_api_key" />
-        </div>
-        <div class="field">
-          <label for="newValue">Value</label>
-          <input id="newValue" type="password" bind:value={newValue} class="input mono" placeholder="secret value" />
-        </div>
-        <div class="actions">
-          <button class="btn cta" onclick={saveEntry}>Save entry</button>
-          <button class="btn ghost" onclick={() => (addModalOpen = false)}>Cancel</button>
+      <div class="sidebar-foot">
+        <div class="row small muted">
+          <span class="badge {gwPrincipal ? 'ok' : ''}">
+            <span class="dot"></span>{gwPrincipal ? 'gateway linked' : 'gateway not linked'}
+          </span>
         </div>
       </div>
+    </aside>
+
+    <div class="main">
+      <header class="topbar">
+        <button class="btn ghost icon-only menu-btn" onclick={() => (navOpen = true)} aria-label="Open navigation">
+          <Icon name="menu" />
+        </button>
+        <span class="topbar-title">{TITLES[route]}</span>
+        <div class="spacer"></div>
+        <button class="btn ghost icon-only" onclick={toggleTheme}
+          aria-label="Toggle theme" title="Toggle theme">
+          <Icon name={theme === 'dark' ? 'sun' : 'moon'} size={17} />
+        </button>
+        <button class="btn ghost" onclick={lock} title="Lock the vault">
+          <Icon name="lock" size={15} /> Lock
+        </button>
+      </header>
+
+      <main class="content">
+        {#if route === 'vault'}
+          <Entries {entries} {meta} loading={loadingEntries}
+            onchanged={loadEntries} onlocked={forceLock} {toast} />
+        {:else if route === 'approvals'}
+          <Approvals token={gwToken} principal={gwPrincipal} health={gwHealth}
+            connecting={gwConnecting} onconnect={connectGateway}
+            ondisconnect={disconnectGateway} onrefresh={refreshGateway}
+            oncount={(n) => (pendingCount = n)} {toast} />
+        {:else if route === 'principals'}
+          <Principals token={gwToken} principal={gwPrincipal} health={gwHealth}
+            connecting={gwConnecting} onconnect={connectGateway}
+            ondisconnect={disconnectGateway} onrefresh={refreshGateway} {toast} />
+        {:else if route === 'activity'}
+          <Activity onlocked={forceLock} {toast} />
+        {:else if route === 'settings'}
+          <Settings token={gwToken} principal={gwPrincipal} health={gwHealth}
+            connecting={gwConnecting} onconnect={connectGateway}
+            ondisconnect={disconnectGateway} onrefresh={refreshGateway}
+            onlock={lock} {toast} />
+        {/if}
+      </main>
     </div>
   </div>
-{/if}
 
-<div class="toast {toast.visible ? 'show' : ''} {toast.kind}">{#if toast.visible}<span>{toast.kind === 'err' ? '✕' : toast.kind === 'ok' ? '✓' : 'ℹ'}</span><span>{toast.msg}</span>{/if}</div>
+  <Toasts {toasts} ondismiss={dismiss} />
+{/if}
