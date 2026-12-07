@@ -24,11 +24,14 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
+# The service root holds the `vaultgw` package, so `python -m vaultgw` resolves.
+WorkingDirectory=/home/admin/.local/share/vaultctl
 # Gateway state: SQLite DB, HMAC pepper and the MITM CA live here.
 ReadWritePaths=/var/lib/vaultgw
 # The store's internal socket + bearer token (created by vaultctl.service).
 ReadOnlyPaths=/run/vaultctl
 
+Environment="HOME=/var/lib/vaultgw"
 Environment="VAULTGW_DB=/var/lib/vaultgw/gateway.db"
 Environment="VAULTGW_PEPPER_FILE=/var/lib/vaultgw/pepper"
 Environment="VAULTGW_CA_DIR=/var/lib/vaultgw/ca"

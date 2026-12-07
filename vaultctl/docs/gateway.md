@@ -711,29 +711,49 @@ does not hand over the master key:
    sudo useradd --system --gid vaultgw --home-dir /var/lib/vaultgw \
         --shell /usr/sbin/nologin vaultgw
    sudo install -d -o vaultgw -g vaultgw -m 0700 /var/lib/vaultgw
-   sudo usermod -aG vaultgw "$USER"     # operator CLI shares the gateway DB
+   # The store chgrp's its socket/token to `vaultgw`, so its user must be a
+   # member of the group.
+   sudo usermod -aG vaultgw "$USER"
+   ```
+
+   `deploy.sh` ships the `vaultgw` package into the service root, so the
+   gateway also needs to *read* its own code and the venv there. Grant traverse
+   + read via an ACL (a default ACL so later deploys inherit it); `data/` stays
+   `0700` and is never exposed:
+
+   ```sh
+   SVC="$HOME/.local/share/vaultctl"
+   sudo setfacl -m u:vaultgw:rx "$HOME" "$HOME/.local" "$HOME/.local/share" "$SVC"
+   sudo setfacl -m  d:u:vaultgw:rx "$SVC"
+   sudo setfacl -R -m u:vaultgw:rX "$SVC/venv" "$SVC/vaultgw"
    ```
 
 2. **Install the two gateway units** (`vaultctl/systemd/vaultgw.service`,
    `vaultgw-serve.service`) and enable them. They run as `vaultgw` with
-   `ProtectSystem=strict`, writing only `/var/lib/vaultgw`.
+   `ProtectSystem=strict`, writing only `/var/lib/vaultgw`, and start with
+   `WorkingDirectory=<service root>` (which holds the `vaultgw` package).
+   `deploy.sh` → `install.sh` does this automatically once the `vaultgw` user
+   exists.
 
 3. **Wire the store unit** (`vaultctl/systemd/vaultctl.service`): it already
    exposes the socket/token under `/run/vaultctl` with `0660`/`0640` group
-   `vaultgw`. To close the session-borrow gap, create the credential file and
-   uncomment the two `LoadCredential=` / `VAULT_UNLOCK_CREDENTIAL` lines:
+   `vaultgw`, and enables service unlock. Provision the credential file
+   (root-owned, no group/other bits, or the store refuses it):
 
    ```sh
    sudo install -d -m 0700 /etc/vaultctl
    sudo install -m 0400 /dev/stdin /etc/vaultctl/master_password   # paste, Enter, ^D
    ```
 
-4. **Initialise the gateway as its own user**, then enroll from a human TTY:
+4. **Initialise the gateway as its own user**, then enroll from a human TTY.
+   Enrollment is the root of trust and refuses a non-interactive caller, so run
+   it (and only it) from your own terminal:
 
    ```sh
-   sudo -u vaultgw python -m vaultgw init
-   sudo -u vaultgw python -m vaultgw sync
-   sudo -u vaultgw python -m vaultgw enroll t3-agent --tier agent
+   SVC="$HOME/.local/share/vaultctl"
+   sudo -u vaultgw -H "$SVC/venv/bin/python" -m vaultgw init
+   sudo -u vaultgw -H "$SVC/venv/bin/python" -m vaultgw sync
+   sudo -u vaultgw -H "$SVC/venv/bin/python" -m vaultgw enroll t3-agent --tier agent
    ```
 
 5. **Approve held requests** (the operator, in group `vaultgw`):

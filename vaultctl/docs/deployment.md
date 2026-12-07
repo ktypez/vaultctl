@@ -35,7 +35,58 @@ journalctl -u vaultctl -f
 
 The installed unit runs from the service root with `VAULT_DATA_DIR` pointed at
 its own `data/` directory, so the production service never executes out of a
-dev checkout.
+dev checkout. `deploy.sh` also ships the `vaultgw/` gateway package into the
+service root, and `install.sh` installs the gateway and web units when their
+prerequisites are present.
+
+## Gateway (uid split)
+
+The credentials gateway (`vaultgw/`) runs as its own unprivileged user, so a
+gateway compromise does not yield the master key. One-time host setup (as
+root):
+
+```bash
+sudo groupadd --system vaultgw
+sudo useradd --system --gid vaultgw --home-dir /var/lib/vaultgw \
+     --shell /usr/sbin/nologin vaultgw
+sudo install -d -o vaultgw -g vaultgw -m 0700 /var/lib/vaultgw
+
+# The store chgrp's its internal socket/token to the `vaultgw` group, so the
+# store's user must be a member. The gateway also needs to read its own code
+# and the venv under the service root; grant traverse + read (plus a default
+# ACL so later `deploy.sh` runs inherit it). `data/` stays 0700 — never exposed.
+sudo usermod -aG vaultgw "$USER"
+sudo setfacl -m u:vaultgw:rx  "$HOME" "$HOME/.local" \
+     "$HOME/.local/share" "$HOME/.local/share/vaultctl"
+sudo setfacl -m  d:u:vaultgw:rx "$HOME/.local/share/vaultctl"
+sudo setfacl -R -m u:vaultgw:rX \
+     "$HOME/.local/share/vaultctl/venv" "$HOME/.local/share/vaultctl/vaultgw"
+
+# Service unlock: the store reads this once at start. It must be root-owned
+# with no group/other bits, or the store refuses it and stays locked.
+sudo install -d -m 0700 /etc/vaultctl
+sudo install -m 0400 /dev/stdin /etc/vaultctl/master_password   # paste, ^D
+```
+
+Then deploy as usual (`./deploy.sh`). Initialise the gateway as its own user
+(the `gateway.db`, HMAC pepper and MITM CA live in `/var/lib/vaultgw`):
+
+```bash
+ROOT="$HOME/.local/share/vaultctl"
+sudo -u vaultgw -H "$ROOT/venv/bin/python" -m vaultgw init
+sudo -u vaultgw -H "$ROOT/venv/bin/python" -m vaultgw sync
+```
+
+Enrollment is the root of trust and needs a real TTY, so run it from your own
+terminal. It prints the `vct_…` identity exactly once:
+
+```bash
+sudo -u vaultgw -H "$ROOT/venv/bin/python" -m vaultgw enroll <name> --tier agent
+```
+
+Operate the approval queue over loopback with the CLI (`vaultctl pending`,
+`vaultctl approve <id>`) or as the gateway user. The admin server stays
+loopback-only; see [gateway.md](gateway.md) for the full spec.
 
 ## Backups
 

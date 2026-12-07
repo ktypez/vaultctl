@@ -35,14 +35,14 @@ Environment="VAULT_INTERNAL_TOKEN_MODE=640"
 Environment="VAULT_INTERNAL_SOCKET_GROUP=vaultgw"
 # Service unlock (P3): read the master password once at start from a systemd
 # credential, so the gateway works without a browser session and the store is
-# not left relying on an expiring session key. Create the source file first
-# (root-owned, 0400) and then uncomment BOTH lines:
+# not left relying on an expiring session key. Provision the source file first
+# (root-owned, no group/other bits — the store refuses an insecure file):
 #
-#   install -d -m 0700 /etc/vaultctl
-#   install -m 0400 /dev/stdin /etc/vaultctl/master_password   # paste password
+#   sudo install -d -m 0700 /etc/vaultctl
+#   sudo install -m 0400 /dev/stdin /etc/vaultctl/master_password   # paste password
 #
-# LoadCredential=master_password:/etc/vaultctl/master_password
-# Environment="VAULT_UNLOCK_CREDENTIAL=%d/master_password"
+LoadCredential=master_password:/etc/vaultctl/master_password
+Environment="VAULT_UNLOCK_CREDENTIAL=%d/master_password"
 ExecStart=/home/admin/.local/share/vaultctl/venv/bin/python /home/admin/.local/share/vaultctl/app.py
 Restart=on-failure
 RestartSec=3
