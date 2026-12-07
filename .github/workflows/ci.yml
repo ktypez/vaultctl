@@ -16,8 +16,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python -m pip install --upgrade pip Flask cryptography
-      - run: python -m compileall -q vaultctl
+      - run: python -m pip install --upgrade pip Flask cryptography mitmproxy
+      - run: python -m compileall -q vaultctl vaultgw
       - run: python -m unittest discover -s tests -v
 
   web:

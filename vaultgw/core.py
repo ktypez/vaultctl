@@ -11,7 +11,7 @@ from typing import Optional
 from . import tokens
 from .config import Config
 from .db import GatewayDB
-from .policy import tier_allows, valid_tier
+from .policy import host_allowed, tier_allows, valid_tier
 from .store_client import StoreClient, StoreError
 
 IDENTITY_KINDS = ("human", "agent", "service")
@@ -68,14 +68,22 @@ class Gateway:
         return ok
 
     # -- authentication ---------------------------------------------------- #
-    def authenticate(self, auth_header: Optional[str]) -> Optional[dict]:
-        """Resolve an ``Authorization: Bearer vct_…`` header to a principal."""
-        token = _bearer(auth_header)
-        if not token.startswith(tokens.IDENTITY_PREFIX):
+    def principal_by_token(self, token: Optional[str]) -> Optional[dict]:
+        """Resolve a raw identity token to its active principal, or ``None``.
+
+        The admin server takes the token from an ``Authorization: Bearer``
+        header (:meth:`authenticate`); the proxy recovers the same token from
+        either a Bearer or a Basic ``Proxy-Authorization`` header.
+        """
+        if not token or not token.startswith(tokens.IDENTITY_PREFIX):
             return None
         row = self.db.principal_by_token_hash(
             tokens.token_hash(self.pepper, token))
         return row if self.db.principal_active(row) else None
+
+    def authenticate(self, auth_header: Optional[str]) -> Optional[dict]:
+        """Resolve an ``Authorization: Bearer vct_…`` header to a principal."""
+        return self.principal_by_token(_bearer(auth_header))
 
     # -- control endpoints ------------------------------------------------- #
     def whoami(self, principal: dict) -> dict:
@@ -114,3 +122,55 @@ class Gateway:
             "host": entry["host"],
             "expires_at": expires_at,
         }
+
+    # -- use-time authorization (proxy path) ------------------------------- #
+    def authorize_use(self, principal: dict, placeholder: str,
+                      host: str) -> dict:
+        """Decide whether ``principal`` may use ``placeholder`` toward ``host``.
+
+        This re-implements the §7 substitution rule at *use* time — a
+        placeholder minted for one host must not be replayable against another,
+        and a token revoked/expired since minting must stop working. Returns
+        ``{decision, reason, entry}`` with ``decision`` one of
+        ``allow | deny | hold``; anything not fully satisfied is ``deny`` (fail
+        closed).
+        """
+        cap = self.db.capability(placeholder)
+        if not cap:
+            return {"decision": "deny", "reason": "unknown_placeholder",
+                    "entry": None}
+        entry_name = cap["entry_name"]
+        if cap["principal_id"] != principal["id"]:
+            return {"decision": "deny", "reason": "foreign_placeholder",
+                    "entry": entry_name}
+        if not self.db.capability_valid(cap):
+            return {"decision": "deny", "reason": "expired_placeholder",
+                    "entry": entry_name}
+        entry = self.db.get_entry(entry_name)
+        if not entry:
+            return {"decision": "deny", "reason": "unknown_entry",
+                    "entry": entry_name}
+        if not tier_allows(principal["tier"], entry["tier_min"]):
+            return {"decision": "deny", "reason": "tier", "entry": entry_name}
+        if not host_allowed(entry["host"], host):
+            return {"decision": "deny", "reason": "host_mismatch",
+                    "entry": entry_name}
+        if entry["needs_approval"]:
+            # Approval flow lands in P3; until then it fails closed.
+            return {"decision": "hold", "reason": "needs_approval",
+                    "entry": entry_name}
+        return {"decision": "allow", "reason": "ok", "entry": entry_name}
+
+    def materialize(self, entry_name: str) -> tuple[Optional[str], Optional[str]]:
+        """Fetch the plaintext for ``entry_name``; returns ``(value, error)``.
+
+        The value is returned to the caller and must never be logged. A locked
+        or unreachable store yields ``(None, reason)`` — the caller fails closed.
+        """
+        try:
+            status, payload = self.store.materialize(entry_name)
+        except StoreError as exc:
+            return None, f"store_unreachable: {exc}"
+        if status == 200 and isinstance(payload.get("value"), str):
+            return payload["value"], None
+        return None, str(payload.get("error") or f"store_{status}")
