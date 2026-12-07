@@ -33,6 +33,7 @@ class Config:
     agent_port: int = 8789
     token_ttl: int = 3600
     approval_timeout: int = 180
+    allow_hosts: str = ""          # extra proxy egress hosts (comma list, globs)
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -51,4 +52,5 @@ class Config:
             agent_port=int(_env("VAULTGW_AGENT_PORT", "8789")),
             token_ttl=int(_env("VAULTGW_TOKEN_TTL", "3600")),
             approval_timeout=int(_env("VAULTGW_APPROVAL_TIMEOUT", "180")),
+            allow_hosts=_env("VAULTGW_ALLOW_HOSTS", ""),
         )

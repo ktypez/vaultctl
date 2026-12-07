@@ -412,7 +412,7 @@ to a principal — which the current single-stream log cannot.
 P0 → P2 can run in one uid first (process split only) and gain the uid split in
 P3 without changing interfaces.
 
-**Status:** P0 + P1 landed.
+**Status:** P0 + P1 + P2 landed.
 
 - **P0** — `vaultctl/internal_api.py` (+ wiring in `app.py`,
   `tests/test_internal_api.py`, `VAULT_INTERNAL=1` in the unit).
@@ -424,8 +424,24 @@ P3 without changing interfaces.
     **unlocked** store (§6) — no self-enrollment, no bypass flag.
   - The admin/control server refuses to bind anything but loopback unless
     `VAULTGW_ALLOW_PUBLIC=1` is set explicitly.
+- **P2** — the forward proxy: `vaultgw/proxy.py` (mitmproxy addon) +
+  `vaultgw/subst.py` and use-time authorization in `core.py`.
+  - Identity from `Proxy-Authorization` (`Bearer` or the `Basic` form curl
+    sends for a proxy userinfo URL); `CONNECT` authenticates once and the
+    tunnel's requests reuse it.
+  - **Open-proxy protection:** any request — or `CONNECT` — to a host not bound
+    to a store entry is refused (`VAULTGW_ALLOW_HOSTS` adds operator extras).
+  - Every `vlt_…` found in headers, the path/query or the body is authorized
+    **together**; one failure fails the whole request (no partial
+    substitution), then the value is host-pinned-substituted and the
+    placeholder consumed.
+  - Run it with `python -m vaultgw proxy` (headless `mitmdump`,
+    `VAULTGW_AGENT_PORT`). `tests/test_gateway_proxy.py` drives a real
+    `mitmdump` against a real store socket and a throwaway upstream
+    (skipped where mitmproxy is not installed).
 
-P2 next — the forward proxy + placeholder substitution.
+P3 next — uid split, per-sandbox CA, the approval flow, TTL/revocation and
+audit correlation.
 
 ---
 
@@ -463,10 +479,39 @@ Gateway (new, `VAULTGW_*`):
 | `VAULTGW_TOKEN_TTL` | `3600` | default placeholder lifetime (seconds) |
 | `VAULTGW_CA_DIR` | `~/.local/share/vaultgw/ca` | MITM CA cert + key (0600) |
 | `VAULTGW_APPROVAL_TIMEOUT` | `180` | seconds a held request waits |
+| `VAULTGW_ALLOW_HOSTS` | *(none)* | extra proxy egress hosts (comma list, `*.` globs); entry hosts are always allowed |
 
 `VAULTGW_ALLOW_PUBLIC=1` is the only way to bind the control server to a
 non-loopback address; without it the gateway refuses to start. There is no
 override for the enrollment guard: a TTY and an unlocked store are required.
+
+### Running the gateway (P2, single uid)
+
+```sh
+# once: create state; enroll a principal (TTY + store unlocked), print its token
+python -m vaultgw init
+python -m vaultgw sync
+python -m vaultgw enroll t3-agent --tier agent      # prints vct_… exactly once
+
+# the two loops (separate processes; P3 gives them their own uid)
+python -m vaultgw serve                              # control: 127.0.0.1:8790
+python -m vaultgw proxy                              # proxy:   127.0.0.1:8789
+```
+
+The agent then uses the proxy and mints placeholders, e.g.:
+
+```sh
+export HTTPS_PROXY=http://$VAULT_IDENTITY@127.0.0.1:8789   # Basic vct_…
+export OPENROUTER_KEY=$(curl -s -x "$HTTPS_PROXY" \
+  -X POST http://127.0.0.1:8790/mint -d '{"entry":"OPENROUTER_KEY"}' \
+  -H "Authorization: Bearer $VAULT_IDENTITY" | jq -r .placeholder)   # vlt_…
+curl -x "$HTTPS_PROXY" https://openrouter.ai/api/v1/chat \
+  -H "Authorization: Bearer $OPENROUTER_KEY"            # upstream sees the key
+```
+
+Do **not** run the proxy with mitmproxy's flow saving (`-w`) or the interactive
+console: the flow in memory holds the real value after substitution. The
+headless `vaultgw proxy` keeps it off disk and out of logs.
 
 ---
 

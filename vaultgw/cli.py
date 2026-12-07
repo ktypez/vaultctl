@@ -158,6 +158,22 @@ def cmd_serve(args) -> int:
     return 0
 
 
+def cmd_proxy(args) -> int:
+    from .proxy import run_proxy
+    gw = _gateway(args)
+    if args.port:
+        gw.config.agent_port = args.port
+    if args.host:
+        gw.config.agent_host = args.host
+    print(f"vaultgw proxy on http://{gw.config.agent_host}:{gw.config.agent_port}"
+          f"  (store: {gw.config.store_socket})")
+    try:
+        run_proxy(gw.config, gw)
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="vaultgw",
                                      description="agent-facing credentials gateway")
@@ -203,6 +219,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("serve", help="run the admin/control server")
     p.add_argument("--port", type=int, default=None)
     p.set_defaults(func=cmd_serve)
+
+    p = sub.add_parser("proxy", help="run the agent-facing forward proxy")
+    p.add_argument("--port", type=int, default=None)
+    p.add_argument("--host", default=None)
+    p.set_defaults(func=cmd_proxy)
 
     return parser
 

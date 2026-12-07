@@ -11,9 +11,11 @@ gateway database therefore yields no live token.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import os
+import re
 import secrets
 
 IDENTITY_PREFIX = "vct_"
@@ -21,10 +23,54 @@ CAPABILITY_PREFIX = "vlt_"
 _TOKEN_BYTES = 32          # 32 bytes -> ~43 urlsafe chars, ~256 bits
 _PEPPER_BYTES = 32
 
+# token_urlsafe(32) is 43 chars of [A-Za-z0-9_-]; require >=20 so a scan cannot
+# match a short accidental string, without pinning the exact mint length.
+_TOKEN_RES = {
+    IDENTITY_PREFIX: re.compile(rb"vct_[A-Za-z0-9_\-]{20,}"),
+    CAPABILITY_PREFIX: re.compile(rb"vlt_[A-Za-z0-9_\-]{20,}"),
+}
+
 __all__ = [
     "IDENTITY_PREFIX", "CAPABILITY_PREFIX",
     "mint_token", "token_hash", "verify_token", "load_or_create_pepper",
+    "find_tokens", "token_from_proxy_auth",
 ]
+
+
+def token_from_proxy_auth(header) -> str | None:
+    """Recover a token from a ``Proxy-Authorization`` header value.
+
+    Accepts ``Bearer <token>`` and the ``Basic base64(<token>:)`` form that
+    curl and most HTTP clients send for a proxy userinfo URL
+    (``http://vct_…@127.0.0.1:8789``). Returns ``None`` if nothing parses.
+    """
+    if not header:
+        return None
+    scheme, _, rest = str(header).partition(" ")
+    rest = rest.strip()
+    if scheme.lower() == "bearer":
+        return rest or None
+    if scheme.lower() == "basic":
+        try:
+            decoded = base64.b64decode(rest + "===").decode("utf-8", "replace")
+        except Exception:
+            return None
+        return decoded.split(":", 1)[0] or None
+    return None
+
+
+def find_tokens(data, prefix: str = CAPABILITY_PREFIX) -> set:
+    """Return every token of ``prefix`` appearing in ``data``.
+
+    ``data`` may be ``bytes`` or ``str``. Used by the gateway to discover
+    placeholders in a request without a per-entry map.
+    """
+    if isinstance(data, str):
+        data = data.encode("utf-8", "surrogateescape")
+    rx = _TOKEN_RES.get(prefix)
+    if rx is None:
+        raise ValueError(f"unknown token prefix: {prefix!r}")
+    return {m.group(0).decode("ascii") for m in rx.finditer(data)}
 
 
 def mint_token(prefix: str) -> str:
