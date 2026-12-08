@@ -1,0 +1,147 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-08T03:40:00Z",
+  "title": "Design System: vaultctl console",
+  "extensions": {
+    "colorMeta": {
+      "accent": { "role": "primary", "displayName": "Signal Violet", "canonical": "#4f46e5", "tonalRamp": ["#15133a", "#161074", "#1f17a5", "#291ed7", "#554ce6", "#8882ed", "#bbb7f5", "#eeedf7"], "darkValue": "#8b87f5" },
+      "accent-hover": { "role": "primary", "displayName": "Signal Violet Deep", "canonical": "#4338ca", "tonalRamp": ["#191735", "#221c69", "#302895", "#3e33c1", "#675ed4", "#948ee1", "#c2bfee", "#efeef6"], "darkValue": "#a29efa" },
+      "accent-weak": { "role": "primary", "displayName": "Signal Wash", "canonical": "#eeeffe", "tonalRamp": ["#0f123d", "#070f7d", "#0a15b2", "#0e1be7", "#3e4af4", "#7880f7", "#b2b6fa", "#ecedf8"], "darkValue": "#20213c" },
+      "bg": { "role": "neutral", "displayName": "Desk Grey", "canonical": "#f5f6f8", "tonalRamp": ["#22252b", "#373e4e", "#4e596f", "#657390", "#8793ab", "#abb3c4", "#cfd4dd", "#f1f2f3"], "darkValue": "#0d1016" },
+      "surface": { "role": "neutral", "displayName": "Panel", "canonical": "#ffffff", "tonalRamp": ["#262626", "#424242", "#5e5e5e", "#7a7a7a", "#999999", "#b8b8b8", "#d6d6d6", "#f2f2f2"], "darkValue": "#151a22" },
+      "surface-2": { "role": "neutral", "displayName": "Panel Low", "canonical": "#f2f4f7", "tonalRamp": ["#20252c", "#333f52", "#485a75", "#5d7598", "#8194b1", "#a7b4c9", "#ccd4e0", "#f1f2f4"], "darkValue": "#1b212a" },
+      "surface-3": { "role": "neutral", "displayName": "Panel High", "canonical": "#e9ecf1", "tonalRamp": ["#20252c", "#343f51", "#495973", "#5f7496", "#8293b0", "#a8b4c7", "#cdd4df", "#f1f2f4"], "darkValue": "#232b36" },
+      "border": { "role": "neutral", "displayName": "Hairline", "canonical": "#e3e6ec", "tonalRamp": ["#21252b", "#363e4f", "#4c5870", "#637392", "#8592ad", "#aab3c5", "#ced4de", "#f1f2f4"], "darkValue": "#262e39" },
+      "border-strong": { "role": "neutral", "displayName": "Hairline Strong", "canonical": "#ccd2db", "tonalRamp": ["#22252b", "#37404e", "#4e5b6f", "#657690", "#8795ab", "#abb5c4", "#cfd5dd", "#f1f2f3"], "darkValue": "#38424f" },
+      "text": { "role": "neutral", "displayName": "Ink", "canonical": "#151820", "tonalRamp": ["#21242c", "#353c50", "#4b5572", "#616f94", "#848fae", "#a9b1c6", "#ced2df", "#f1f2f4"], "darkValue": "#e7ebf1" },
+      "muted": { "role": "neutral", "displayName": "Muted Ink", "canonical": "#5b6472", "tonalRamp": ["#232629", "#3b414a", "#545c69", "#6d7788", "#8e97a4", "#b0b6c0", "#d2d5db", "#f1f2f3"], "darkValue": "#9aa4b3" },
+      "faint": { "role": "neutral", "displayName": "Faint Ink", "canonical": "#647080", "tonalRamp": ["#232629", "#3a414a", "#535d6a", "#6b7889", "#8c97a6", "#afb6c0", "#d1d5db", "#f1f2f3"], "darkValue": "#828d9c" },
+      "ok": { "role": "tertiary", "displayName": "Verified Green", "canonical": "#157347", "tonalRamp": ["#143827", "#147045", "#1da063", "#26cf80", "#52e09e", "#86e9bb", "#baf2d8", "#eef7f3"], "darkValue": "#4ade80" },
+      "warn": { "role": "tertiary", "displayName": "Caution Amber", "canonical": "#946200", "tonalRamp": ["#402f0c", "#855800", "#bd7d00", "#f5a200", "#ffba33", "#ffcf70", "#ffe3ad", "#f9f4eb"], "darkValue": "#fbbf24" },
+      "danger": { "role": "tertiary", "displayName": "Halt Red", "canonical": "#c0362c", "tonalRamp": ["#371816", "#6c1e19", "#9a2b23", "#c7382e", "#d96259", "#e4918b", "#f0c0bd", "#f7efee"], "darkValue": "#f87171" },
+      "info": { "role": "tertiary", "displayName": "Info Blue", "canonical": "#0b6bcb", "tonalRamp": ["#0f263e", "#07427e", "#0a5eb3", "#0d7ae8", "#3d99f5", "#78b8f8", "#b2d6fb", "#ecf2f8"], "darkValue": "#60a5fa" }
+    },
+    "typographyMeta": {
+      "display": { "displayName": "Display", "purpose": "Page titles and headings; Space Grotesk gives structure a technical edge." },
+      "body": { "displayName": "Body", "purpose": "All prose and table cells; Sarabun carries Thai and Latin together." },
+      "label": { "displayName": "Label", "purpose": "Field labels and form legends." },
+      "mono": { "displayName": "Mono", "purpose": "Machine-produced values: entry names, vct_/vlt_ tokens, ids, timestamps, counts." }
+    },
+    "shadows": [
+      { "name": "ambient", "value": "0 1px 2px rgba(16,24,40,.06)", "purpose": "Resting cards and the selected segment." },
+      { "name": "ambient-plus", "value": "0 1px 2px rgba(16,24,40,.06), 0 2px 8px rgba(16,24,40,.06)", "purpose": "Hover-raised surfaces." },
+      { "name": "floating", "value": "0 18px 48px rgba(16,24,40,.18)", "purpose": "Modals, toasts, the open mobile drawer." }
+    ],
+    "motion": [
+      { "name": "state", "value": "0.12s ease", "purpose": "Background and border-colour shifts on buttons, inputs and nav items." },
+      { "name": "modal-pop", "value": "0.14s ease-out", "purpose": "Modal enter (translateY(8px) scale(.98) to rest)." },
+      { "name": "toast-slidein", "value": "0.18s ease-out", "purpose": "Toast enter from the bottom-right." },
+      { "name": "sidebar", "value": "0.18s ease", "purpose": "Off-canvas drawer slide below 860px." },
+      { "name": "spin", "value": "0.7s linear infinite", "purpose": "Indeterminate loading spinner." },
+      { "name": "reduced", "value": "prefers-reduced-motion: reduce", "purpose": "Collapses all animation and transition durations to ~0." }
+    ],
+    "breakpoints": [
+      { "name": "md", "value": "860px", "purpose": "Below: sidebar goes off-canvas, content padding and table padding tighten, key/value grids collapse." }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "The single most important action in a view (unlock, add entry, approve).",
+      "html": "<button class=\"ds-btn ds-btn-primary\">Add entry</button>",
+      "css": ".ds-btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding: 8px 13px; border-radius: 10px; font-family: 'Sarabun', system-ui, sans-serif; font-size: 14px; font-weight: 500; white-space: nowrap; cursor: pointer; border: 1px solid transparent; transition: background .12s, border-color .12s, transform .05s; } .ds-btn-primary { background: var(--accent, #4f46e5); color: var(--on-accent, #fff); border-color: var(--accent, #4f46e5); } .ds-btn-primary:hover { background: var(--accent-hover, #4338ca); border-color: var(--accent-hover, #4338ca); } .ds-btn-primary:active { transform: translateY(1px); } .ds-btn-primary:focus-visible { outline: 2px solid var(--accent, #4f46e5); outline-offset: 2px; }"
+    },
+    {
+      "name": "Secondary Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "The default action; surface fill with a visible hairline edge.",
+      "html": "<button class=\"ds-btn ds-btn-secondary\">Cancel</button>",
+      "css": ".ds-btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding: 8px 13px; border-radius: 10px; font-family: 'Sarabun', system-ui, sans-serif; font-size: 14px; font-weight: 500; white-space: nowrap; cursor: pointer; transition: background .12s, border-color .12s, transform .05s; } .ds-btn-secondary { background: var(--surface, #fff); color: var(--text, #151820); border: 1px solid var(--border-strong, #ccd2db); } .ds-btn-secondary:hover { background: var(--surface-2, #f2f4f7); } .ds-btn-secondary:active { transform: translateY(1px); } .ds-btn-secondary:focus-visible { outline: 2px solid var(--accent, #4f46e5); outline-offset: 2px; }"
+    },
+    {
+      "name": "Danger Button",
+      "kind": "button",
+      "refersTo": "button-danger",
+      "description": "Destructive action (delete entry, revoke principal); outlined red, never a filled red primary.",
+      "html": "<button class=\"ds-btn ds-btn-danger\">Revoke</button>",
+      "css": ".ds-btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding: 8px 13px; border-radius: 10px; font-family: 'Sarabun', system-ui, sans-serif; font-size: 14px; font-weight: 500; white-space: nowrap; cursor: pointer; transition: background .12s, border-color .12s, transform .05s; } .ds-btn-danger { background: var(--surface, #fff); color: var(--danger, #c0362c); border: 1px solid color-mix(in srgb, var(--danger, #c0362c) 40%, var(--border, #e3e6ec)); } .ds-btn-danger:hover { background: var(--danger-weak, #fbe9e7); } .ds-btn-danger:active { transform: translateY(1px); } .ds-btn-danger:focus-visible { outline: 2px solid var(--accent, #4f46e5); outline-offset: 2px; }"
+    },
+    {
+      "name": "Text Field",
+      "kind": "input",
+      "refersTo": "input",
+      "description": "Labelled input with a hint / error stack; focus adds an accent glow.",
+      "html": "<label class=\"ds-field\"><span class=\"ds-field-label\">Entry name</span><input class=\"ds-input\" placeholder=\"STRIPE_KEY\" /></label>",
+      "css": ".ds-field { display: flex; flex-direction: column; gap: 6px; font-family: 'Sarabun', system-ui, sans-serif; } .ds-field-label { font-size: 13px; font-weight: 600; color: var(--muted, #5b6472); } .ds-input { font-family: inherit; font-size: 14px; color: var(--text, #151820); background: var(--surface, #fff); border: 1px solid var(--border-strong, #ccd2db); border-radius: 10px; padding: 9px 11px; width: 100%; transition: border-color .12s, box-shadow .12s; } .ds-input::placeholder { color: var(--faint, #647080); } .ds-input:focus { outline: none; border-color: var(--accent, #4f46e5); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent, #4f46e5) 22%, transparent); }"
+    },
+    {
+      "name": "Active Navigation Item",
+      "kind": "nav",
+      "refersTo": "nav-item-active",
+      "description": "Sidebar row in its active state: accent wash, accent text, optional pending count.",
+      "html": "<a class=\"ds-nav-item ds-nav-item-active\"><svg class=\"ds-nav-icon\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"4\" y=\"4\" width=\"16\" height=\"16\" rx=\"3\"/><path d=\"M9 12h6\"/></svg><span>Vault</span><span class=\"ds-nav-count\">12</span></a>",
+      "css": ".ds-nav-item { display: flex; align-items: center; gap: 10px; padding: 9px 10px; border-radius: 10px; color: var(--muted, #5b6472); font-family: 'Sarabun', system-ui, sans-serif; font-weight: 500; font-size: 14px; cursor: pointer; text-decoration: none; } .ds-nav-item:hover { background: var(--surface-2, #f2f4f7); color: var(--text, #151820); } .ds-nav-item-active { background: var(--accent-weak, #eeeffe); color: var(--accent, #4f46e5); font-weight: 600; } .ds-nav-icon { width: 18px; height: 18px; flex: 0 0 18px; } .ds-nav-count { margin-left: auto; font-family: 'DM Mono', monospace; font-size: 12px; background: var(--surface-3, #e9ecf1); color: var(--muted, #5b6472); padding: 1px 7px; border-radius: 999px; } .ds-nav-item-active .ds-nav-count { background: var(--accent, #4f46e5); color: var(--on-accent, #fff); }"
+    },
+    {
+      "name": "Card",
+      "kind": "card",
+      "refersTo": "card",
+      "description": "The container for a titled block of content; flat at rest with a 1px hairline.",
+      "html": "<section class=\"ds-card\"><header class=\"ds-card-head\"><h2>Pending approvals</h2></header><div class=\"ds-card-body\">Nothing is waiting on you.</div></section>",
+      "css": ".ds-card { background: var(--surface, #fff); border: 1px solid var(--border, #e3e6ec); border-radius: 14px; box-shadow: 0 1px 2px rgba(16,24,40,.06); font-family: 'Sarabun', system-ui, sans-serif; overflow: hidden; } .ds-card-head { padding: 16px 18px; border-bottom: 1px solid var(--border, #e3e6ec); } .ds-card-head h2 { margin: 0; font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 15px; font-weight: 700; letter-spacing: -0.01em; color: var(--text, #151820); } .ds-card-body { padding: 18px; color: var(--muted, #5b6472); font-size: 14px; }"
+    },
+    {
+      "name": "Status Badge",
+      "kind": "chip",
+      "refersTo": "badge",
+      "description": "Compact status / tier / metadata pill; a leading dot uses the current colour.",
+      "html": "<span class=\"ds-badge ds-badge-warn\"><span class=\"ds-badge-dot\"></span>needs approval</span>",
+      "css": ".ds-badge { display: inline-flex; align-items: center; gap: 5px; font-family: 'Sarabun', system-ui, sans-serif; font-size: 11.5px; font-weight: 600; line-height: 1; padding: 4px 8px; border-radius: 999px; background: var(--surface-3, #e9ecf1); color: var(--muted, #5b6472); } .ds-badge-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; } .ds-badge-ok { background: var(--ok-weak, #e4f5ea); color: var(--ok, #157347); } .ds-badge-warn { background: var(--warn-weak, #fcf3d6); color: var(--warn, #946200); } .ds-badge-danger { background: var(--danger-weak, #fbe9e7); color: var(--danger, #c0362c); } .ds-badge-info { background: var(--info-weak, #e7f1fd); color: var(--info, #0b6bcb); }"
+    },
+    {
+      "name": "Toast",
+      "kind": "custom",
+      "description": "Transient result notification; only the icon and border take the semantic colour.",
+      "html": "<div class=\"ds-toast ds-toast-ok\"><svg class=\"ds-toast-icon\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><path d=\"M20 6 9 17l-5-5\"/></svg><span>Entry saved</span></div>",
+      "css": ".ds-toast { display: flex; align-items: center; gap: 9px; padding: 11px 14px; border-radius: 10px; font-family: 'Sarabun', system-ui, sans-serif; font-size: 14px; font-weight: 500; background: var(--surface, #fff); color: var(--text, #151820); border: 1px solid var(--border-strong, #ccd2db); box-shadow: 0 18px 48px rgba(16,24,40,.18); min-width: 220px; max-width: 360px; } .ds-toast-icon { width: 17px; height: 17px; flex: 0 0 17px; } .ds-toast-ok { border-color: color-mix(in srgb, var(--ok, #157347) 45%, var(--border, #e3e6ec)); } .ds-toast-ok .ds-toast-icon { color: var(--ok, #157347); } .ds-toast-err { border-color: color-mix(in srgb, var(--danger, #c0362c) 45%, var(--border, #e3e6ec)); } .ds-toast-err .ds-toast-icon { color: var(--danger, #c0362c); }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Night Desk",
+    "overview": "A calm operator's desk in a dim room. The console is a working surface, not a showcase: the chrome recedes into neutral greys so the credentials, decisions and timestamps are the only things that carry colour. Every element sits flat on a hairline grid; the one violet accent appears where action or attention is required and nowhere else. Nothing is decorative, because on this surface a decoration is a distraction from a decision. The system is built for a single operator who already knows the tool — the same person who uses the vaultctl CLI. Light and dark are peers: one token set drives both. This is an Operate surface, where ambition shows up as precision and restraint; it rejects the illustrated backdrop, third-party UI kit and heavy resting shadows it replaced.",
+    "keyCharacteristics": [
+      "Neutral grey ground; a single violet accent carrying all emphasis.",
+      "Flat at rest — 1px hairline borders plus a soft ambient shadow, nothing more.",
+      "One token set, two equal themes (light and dark).",
+      "Compact, scannable density for a repeat operator.",
+      "Machine values (entry names, tokens, timestamps) in monospace.",
+      "Self-hosted assets only — the strict same-origin CSP is a hard constraint."
+    ],
+    "rules": [
+      { "name": "The One Voice Rule", "body": "The accent is the only colour used for emphasis, and it covers roughly ≤10% of any given screen. Its rarity is what makes it read as \"act here\" rather than \"here is a colour\".", "section": "colors" },
+      { "name": "The Theme Parity Rule", "body": "Every colour is a token with a light and a dark value. Components consume var(--…) and never test the theme. A raw hex outside this list is a bug.", "section": "colors" },
+      { "name": "The Monospace-For-Machines Rule", "body": "Anything the machine produced or will parse — an entry name, a vct_…/vlt_… token, an id, a timestamp, a count — is set in DM Mono. Human-authored prose is never monospaced.", "section": "typography" },
+      { "name": "The Two-Weight Rule", "body": "Text is regular or 600/700. There is no 500 body text; weight, not colour alone, separates the primary line from its subtitle.", "section": "typography" },
+      { "name": "The Flat-By-Default Rule", "body": "Surfaces are flat at rest; a shadow never signals \"this is a card\". Only modal, toast and the off-canvas drawer may use --shadow-lg. If you are reaching for a shadow to group content, use a border.", "section": "elevation" }
+    ],
+    "dos": [
+      "Do carry every colour through a var(--…) token with both a light and a dark value (The Theme Parity Rule).",
+      "Do set machine-produced values (entry names, tokens, ids, timestamps, counts) in DM Mono (The Monospace-For-Machines Rule).",
+      "Do keep the accent for the primary action and the active nav item, on roughly ≤10% of a screen (The One Voice Rule).",
+      "Do separate surfaces with a 1px hairline; treat shadows as ambient, not structural (The Flat-By-Default Rule).",
+      "Do give every interactive element a :focus-visible ring and a defined :hover, and keep destructive actions outlined in --danger.",
+      "Do style the browser chrome — scrollbars, selection, caret — from the palette so light and dark feel finished."
+    ],
+    "donts": [
+      "Don't add a decorative backdrop, illustration or mascot; there is no scenery behind the vault (a confirmed reversal of the prior design).",
+      "Don't reintroduce a third-party UI kit; the design system is owned and self-contained.",
+      "Don't use the accent semantically — pending/held is amber, denial and revoke are red, success is green; the accent is never a status.",
+      "Don't put a resting --shadow-lg on a card, or a filled red primary button.",
+      "Don't add a second breakpoint or a new radius/spacing value without a reason the existing scale can't cover.",
+      "Don't load any font, icon or sprite from a CDN — the strict same-origin CSP is a brand commitment; assets are self-hosted or inline."
+    ]
+  }
+}
