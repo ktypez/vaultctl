@@ -65,6 +65,7 @@ a { color: inherit; }
   font: 700 var(--fs-lg) / 1 var(--font-display);
   box-shadow: 0 3px 10px hsl(var(--hue-pri) 60% 78% / .5);
 }
+.logo svg, .mono-mark svg { display: block; width: 100%; height: 100%; }
 .word { display: flex; flex-direction: column; line-height: 1.05; min-width: 0; }
 .word b { font-family: var(--font-display); font-size: var(--fs-md); letter-spacing: .02em; }
 .word small { margin-top: 3px; font-size: var(--fs-2xs); font-weight: 700; letter-spacing: .12em; text-transform: uppercase; color: var(--ink-3); }
