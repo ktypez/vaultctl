@@ -26,7 +26,7 @@ var rootCmd = &cobra.Command{
 	Short: "Zero-knowledge credentials vault",
 	Long: theme.Banner() + "\n\n" +
 		theme.Dim.Render("Store API keys, tokens and passwords encrypted at rest.") + "\n" +
-		theme.Dim.Render("Nothing leaves your machine. Master password never stored."),
+		theme.Dim.Render("Master password is only cached locally when explicitly requested."),
 	SilenceUsage:  true,
 	SilenceErrors: true,
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
@@ -55,6 +55,8 @@ func die(err error) {
 
 func init() {
 	rootCmd.PersistentFlags().BoolVar(&jsonOut, "json", false, "machine-readable JSON output")
+	unlockCmd.Flags().BoolVar(&rememberMasterPassword, "remember", false,
+		"cache the master password in ~/.vault-password with mode 0600")
 
 	rootCmd.AddCommand(
 		statusCmd,
@@ -67,7 +69,6 @@ func init() {
 		changePasswordCmd,
 		execCmd,
 		auditCmd,
-		copyCmd,
 		versionCmd,
 	)
 }

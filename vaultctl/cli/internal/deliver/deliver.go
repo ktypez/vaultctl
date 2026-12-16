@@ -1,5 +1,5 @@
 // Package deliver hands a secret to a child process without putting it in the
-// environment (docs/gateway.md §9):
+// environment:
 //
 //   - FD: an anonymous (unlinked) file the child reads through an inherited
 //     descriptor (ExtraFiles[0] → child fd 3).

@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/charmbracelet/x/ansi"
 	"github.com/spf13/cobra"
 
 	"github.com/ktypez/vaultctl/cli/internal/client"
@@ -18,39 +17,6 @@ import (
 )
 
 var force bool
-
-// ------------------------------------------------------------------- copy
-
-var copyCmd = &cobra.Command{
-	Use:     "copy <name>",
-	Aliases: []string{"cp"},
-	Short:   "Copy a secret to the clipboard (OSC52)",
-	Long: "Copy a secret to the system clipboard via OSC52 (works over SSH).\n\n" +
-		theme.Dim.Render("The secret is redacted from terminal echoes but the clipboard\n") +
-		theme.Dim.Render("retains it. Clear the clipboard when you are done."),
-	Args: cobra.ExactArgs(1),
-	RunE: func(cmd *cobra.Command, args []string) error {
-		if err := ensureSession(); err != nil {
-			return err
-		}
-		name := args[0]
-		var value string
-		if err := spin.Run("reading "+name, func() error {
-			var e error
-			value, e = Vault.Get(name)
-			return e
-		}); err != nil {
-			return err
-		}
-		if !spin.IsTTY(os.Stdout) {
-			return fmt.Errorf("copy needs a terminal (stdout is not a TTY)")
-		}
-		os.Stdout.WriteString(ansi.SetSystemClipboard(value))
-		fmt.Println(theme.Ok.Render("✓ ") + "copied " + theme.Accent.Render(name) +
-			theme.Dim.Render(" to clipboard"))
-		return nil
-	},
-}
 
 // ------------------------------------------------------------------- exec
 
@@ -69,7 +35,7 @@ var execCmd = &cobra.Command{
 		theme.Dim.Render("--fd VAR         pass the value on inherited fd 3; VAR holds only \"3\"\n") +
 		theme.Dim.Render("--credfile VAR   write a 0400 file; VAR holds only its path\n\n") +
 		theme.Dim.Render("The fd and credfile modes keep the value out of the environment\n") +
-		theme.Dim.Render("entirely (docs/gateway.md §9)."),
+		theme.Dim.Render("entirely."),
 	Args: cobra.MinimumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		dash := cmd.ArgsLenAtDash()
@@ -97,7 +63,7 @@ var execCmd = &cobra.Command{
 		var value string
 		if err := spin.Run("reading "+name, func() error {
 			var e error
-			value, e = Vault.Get(name)
+			value, e = Vault.GetForExec(name)
 			return e
 		}); err != nil {
 			return err

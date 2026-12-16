@@ -163,3 +163,61 @@ func TestValidateName(t *testing.T) {
 		}
 	}
 }
+
+func TestGetForExecUsesSessionAndDoesNotSendPassword(t *testing.T) {
+	var authHeaders []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authHeaders = append(authHeaders, r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"name": "K", "value": "secret"})
+	}))
+	defer srv.Close()
+
+	c := &Client{Base: srv.URL, Home: t.TempDir(), http: srv.Client()}
+	if _, err := c.Get("K"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.GetForExec("K"); err != nil {
+		t.Fatal(err)
+	}
+	if len(authHeaders) != 2 || authHeaders[0] != "" || authHeaders[1] != "" {
+		t.Fatalf("Authorization headers = %#v", authHeaders)
+	}
+}
+
+func TestPasswordCacheIsPrivateAndRoundTrips(t *testing.T) {
+	c := &Client{Home: t.TempDir()}
+	if err := c.SavePassword("a master password"); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(c.PasswordFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("password file mode = %o, want 600", info.Mode().Perm())
+	}
+	got, err := c.Password()
+	if err != nil || got != "a master password" {
+		t.Fatalf("Password() = %q, %v", got, err)
+	}
+}
+
+func TestPasswordCacheRejectsInsecureFileAndClears(t *testing.T) {
+	c := &Client{Home: t.TempDir()}
+	if err := os.WriteFile(c.PasswordFile(), []byte("password\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Password(); err == nil {
+		t.Fatal("accepted password file with group/world permissions")
+	}
+	if err := os.Chmod(c.PasswordFile(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ClearPassword(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ClearPassword(); err != nil {
+		t.Fatal(err)
+	}
+}

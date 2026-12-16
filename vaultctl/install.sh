@@ -17,7 +17,7 @@ sudo install -m 0644 "$UNIT_SRC" "$SYSD/vaultctl.service"
 # Retire legacy units if present.
 for legacy in kinko.service vaultweb.service vaultgw.service vaultgw-serve.service; do
   if [ -f "$SYSD/$legacy" ]; then
-    sudo systemctl disable "$legacy" 2>/dev/null || true
+    sudo systemctl disable --now "$legacy" 2>/dev/null || true
     sudo rm -f "$SYSD/$legacy" "$SYSD/multi-user.target.wants/$legacy"
     echo "removed legacy $legacy"
   fi

@@ -518,12 +518,13 @@ def get_entry(name):
     if err:
         audit("get", name, "deny", "locked")
         return err
+    key = s["key"]
     e = load_vault()["entries"].get(name)
     if not e:
         audit("get", name, "deny", "not_found")
         return jsonify({"error": "not found"}), 404
     try:
-        value = decrypt(s["key"], bytes.fromhex(e["nonce"]), bytes.fromhex(e["ct"]))
+        value = decrypt(key, bytes.fromhex(e["nonce"]), bytes.fromhex(e["ct"]))
     except Exception:
         audit("get", name, "deny", "decrypt_failed")
         return jsonify({"error": "decryption failed"}), 500

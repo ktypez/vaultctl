@@ -48,7 +48,17 @@ vaultctl delete MY_TOKEN              # remove (confirms on a TTY; --force to sk
 vaultctl unlock / lock                # open / wipe a 30-minute session
 vaultctl audit 50                     # last 50 access decisions (never values)
 vaultctl change-password              # rotate the master password
+vaultctl unlock --remember          # optionally cache privately for agent exec
 ```
+
+`unlock --remember` caches the master password in `~/.vault-password` with
+mode `0600`; the CLI never accepts it from argv or environment variables.
+Subsequent `exec` calls can unlock the service automatically without displaying
+the password. `vaultctl lock` also removes the local password cache.
+
+This protects against accidental output, transcript, and log exposure—not a
+shell-capable process under the same Unix user, which can read the cache. Use a
+separate Unix account for a stronger OS-level boundary.
 
 Output is plain text on a TTY and plain/JSON when piped (the machine
 contract: `list` → one name per line, `status`/`set`/`delete` → JSON,
@@ -160,8 +170,8 @@ Full guide: [`vaultctl/docs/backup.md`](vaultctl/docs/backup.md).
   shells and human terminals only.
 - **Not contained:** output masking is not containment (a hostile child can
   re-encode a value it was given); anything running as your user — including
-  an agent with a shell — can read `~/.vault-password` directly. The OS user
-  is the trust boundary. Details: [`vaultctl/docs/security.md`](vaultctl/docs/security.md).
+  an agent with a shell — can read `~/.vault-password` if it is cached. The OS user is the
+  trust boundary. Details: [`vaultctl/docs/security.md`](vaultctl/docs/security.md).
 
 ## Repository layout
 

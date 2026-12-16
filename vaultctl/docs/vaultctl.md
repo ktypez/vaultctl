@@ -9,9 +9,9 @@ vaultctl list                            # all entry names
 vaultctl get <name>                      # print a secret to stdout (trusted shells only)
 vaultctl set <name> [value] [--stdin]    # create / update (omit value → masked prompt; --stdin reads stdin)
 vaultctl delete <name>                   # remove (confirms on a TTY; --force to skip)
-vaultctl lock                            # wipe the session
-vaultctl unlock                          # open a session (password from env/file)
-vaultctl change-password [new]           # rotate the master password
+vaultctl lock                            # lock and clear local password cache
+vaultctl unlock [--remember]             # open session; optionally cache privately
+vaultctl change-password                 # rotate using masked prompts
 vaultctl exec <name> [--env VAR | --fd VAR | --credfile VAR] -- <cmd> [args...]  # deliver value, never printed
 vaultctl audit [N]                       # last N audit records (JSONL, never values)
 ```
@@ -23,15 +23,17 @@ contract matches the legacy CLI (`list` → one name per line, `status`/`set`/
 
 ## Authentication
 
-The master password is read from `$VAULT_PASSWORD` or `~/.vault-password`
-(mode `0600`). When neither is available and stdin is a terminal, commands
-prompt for it with a masked input. Session state is cached in `~/.vault-cookie`
-and `~/.vault-csrf` (mode `0600`) so repeated calls are fast; sessions expire
-after 30 minutes of inactivity.
+Commands first use the session cookie. If the server is locked, the CLI reads
+the master password from `~/.vault-password` only when that file is a regular
+file with mode `0600` or stricter. Otherwise a terminal command prompts with
+masked input. Passwords are never accepted from argv or environment variables.
+Use `vaultctl unlock --remember` to cache the password privately; `vaultctl lock`
+removes that cache. Session state is cached in `~/.vault-cookie` and
+`~/.vault-csrf` (mode `0600`) and expires after 30 minutes of inactivity.
 
 ```bash
-export VAULT_PASSWORD=...        # or create ~/.vault-password
-vaultctl list
+vaultctl unlock --remember       # masked prompt, private 0600 cache
+vaultctl exec NOUS_API_KEY -- my-tool --auth
 ```
 
 ## `exec` — safe consumption

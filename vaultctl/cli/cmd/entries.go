@@ -3,6 +3,7 @@ package cmd
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -30,23 +31,45 @@ func writeJSON(v any) error {
 	return err
 }
 
-// ensureSession opens a session, prompting interactively for the password
-// when no cached credential is available.
+// ensureSession uses the private cached password, then falls back to a masked
+// terminal prompt. It never reads a password from argv or the environment.
 func ensureSession() error {
+	return ensureSessionWithRemember(false)
+}
+
+func ensureSessionWithRemember(remember bool) error {
 	if !Vault.IsLocked() {
+		if remember {
+			if _, err := Vault.Password(); err != nil {
+				pw, perr := prompt.Password("Master password")
+				if perr != nil {
+					return perr
+				}
+				if err := Vault.Unlock(pw); err != nil {
+					return err
+				}
+				return Vault.SavePassword(pw)
+			}
+		}
 		return nil
 	}
-	if _, err := Vault.Password(); err != nil {
-		if !spin.IsTTY(os.Stdin) {
-			return err
-		}
-		pw, perr := prompt.Password("Master password")
-		if perr != nil {
-			return perr
-		}
-		return Vault.Unlock(pw)
+	if err := Vault.EnsureUnlocked(); err == nil {
+		return nil
 	}
-	return spin.Run("unlocking vault", Vault.EnsureUnlocked)
+	if !spin.IsTTY(os.Stdin) {
+		return client.ErrNoPassword
+	}
+	pw, err := prompt.Password("Master password")
+	if err != nil {
+		return err
+	}
+	if err := Vault.Unlock(pw); err != nil {
+		return err
+	}
+	if remember {
+		return Vault.SavePassword(pw)
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------- status
@@ -165,12 +188,17 @@ var getCmd = &cobra.Command{
 
 // ------------------------------------------------------------------- set
 
+// setStdin reads the value from stdin instead of argv or a prompt, so the
+// secret never appears in the command line (transcripts, `ps`, history).
+var setStdin bool
+
 var setCmd = &cobra.Command{
 	Use:   "set <name> [value]",
 	Short: "Create or update an entry",
 	Long: "Create or update an entry.\n\n" +
 		theme.Dim.Render("Omit the value to be prompted with a masked input (keeps the\n") +
-		theme.Dim.Render("secret out of your shell history)."),
+		theme.Dim.Render("secret out of your shell history). --stdin reads the value from\n") +
+		theme.Dim.Render("stdin instead, so it never appears in argv."),
 	Args: cobra.RangeArgs(1, 2),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
@@ -184,9 +212,21 @@ var setCmd = &cobra.Command{
 		existed := Vault.Has(name)
 
 		var value string
-		if len(args) == 2 {
+		switch {
+		case setStdin && len(args) == 2:
+			return fmt.Errorf("--stdin cannot be combined with a value argument")
+		case setStdin:
+			b, err := io.ReadAll(os.Stdin)
+			if err != nil {
+				return err
+			}
+			value = strings.TrimRight(string(b), "\r\n")
+			if value == "" {
+				return fmt.Errorf("no value given on stdin")
+			}
+		case len(args) == 2:
 			value = args[1]
-		} else {
+		default:
 			if !spin.IsTTY(os.Stdin) {
 				return fmt.Errorf("no value given and stdin is not a terminal")
 			}
@@ -253,25 +293,10 @@ var deleteCmd = &cobra.Command{
 
 var unlockCmd = &cobra.Command{
 	Use:   "unlock",
-	Short: "Unlock the vault for 30 minutes",
+	Short: "Unlock the vault; optionally cache the password privately",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		var pw string
-		if p, err := Vault.Password(); err == nil {
-			pw = p
-		} else {
-			if !spin.IsTTY(os.Stdin) {
-				return err
-			}
-			p, perr := prompt.Password("Master password")
-			if perr != nil {
-				return perr
-			}
-			pw = p
-		}
-		if err := spin.Run("unlocking vault", func() error {
-			return Vault.Unlock(pw)
-		}); err != nil {
+		if err := ensureSessionWithRemember(rememberMasterPassword); err != nil {
 			return err
 		}
 		if !pretty() {
@@ -283,6 +308,8 @@ var unlockCmd = &cobra.Command{
 		return nil
 	},
 }
+
+var rememberMasterPassword bool
 
 // ------------------------------------------------------------------ lock
 
@@ -310,26 +337,21 @@ var changePasswordCmd = &cobra.Command{
 	Use:     "change-password [new]",
 	Aliases: []string{"passwd"},
 	Short:   "Rotate the master password",
-	Args:    cobra.MaximumNArgs(1),
+	Args:    cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if err := ensureSession(); err != nil {
 			return err
 		}
-		current, err := Vault.Password()
+		if !spin.IsTTY(os.Stdin) {
+			return fmt.Errorf("change-password requires a terminal for masked prompts")
+		}
+		current, err := prompt.Password("Current master password")
 		if err != nil {
 			return err
 		}
-		var next string
-		if len(args) == 1 {
-			next = args[0]
-		} else {
-			if !spin.IsTTY(os.Stdin) {
-				return fmt.Errorf("usage: vaultctl change-password <new-password>")
-			}
-			next, err = prompt.NewPassword()
-			if err != nil {
-				return err
-			}
+		next, err := prompt.NewPassword()
+		if err != nil {
+			return err
 		}
 		if err := spin.Run("rotating master password", func() error {
 			return Vault.ChangePassword(current, next)
@@ -337,11 +359,10 @@ var changePasswordCmd = &cobra.Command{
 			return err
 		}
 		if !pretty() {
-			fmt.Println("password changed and " + Vault.PasswordFile() + " updated")
+			fmt.Println("password changed")
 			return nil
 		}
-		fmt.Println(theme.Ok.Render("✓ ") + "password changed and cached to " +
-			theme.Dim.Render(Vault.PasswordFile()))
+		fmt.Println(theme.Ok.Render("✓ ") + "password changed")
 		return nil
 	},
 }

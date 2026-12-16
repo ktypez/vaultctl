@@ -25,9 +25,9 @@ const (
 	HomeEnv = "VAULTCTL_HOME"
 )
 
-// ErrNoPassword is returned when no master password source is available.
-var ErrNoPassword = errors.New(
-	"no password: set VAULT_PASSWORD or create ~/.vault-password (mode 0600)")
+// ErrNoPassword is returned when no private password cache is available.
+var ErrNoPassword = fmt.Errorf(
+	"no cached master password; run `vaultctl unlock --remember` in a terminal")
 
 // Client holds a configured vault HTTP client.
 type Client struct {
@@ -89,26 +89,68 @@ func New() *Client {
 func (c *Client) cookieFile() string { return filepath.Join(c.Home, ".vault-cookie") }
 func (c *Client) csrfFile() string   { return filepath.Join(c.Home, ".vault-csrf") }
 
-// PasswordFile is where the master password may be cached (mode 0600).
+// PasswordFile holds the local master-password cache (mode 0600).
 func (c *Client) PasswordFile() string { return filepath.Join(c.Home, ".vault-password") }
 
-// URL returns the backend base URL.
-func (c *Client) URL() string { return c.Base }
-
-// Password resolves the master password: $VAULT_PASSWORD, then the cached file.
+// Password reads only a private regular file; environment variables are
+// intentionally not accepted because they can leak through process metadata.
 func (c *Client) Password() (string, error) {
-	if p := os.Getenv("VAULT_PASSWORD"); p != "" {
-		return p, nil
+	path := c.PasswordFile()
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm()&0o077 != 0 {
+		return "", ErrNoPassword
 	}
-	b, err := os.ReadFile(c.PasswordFile())
+	b, err := os.ReadFile(path)
 	if err != nil {
 		return "", ErrNoPassword
 	}
-	if p := strings.TrimSpace(string(b)); p != "" {
-		return p, nil
+	pw := strings.TrimSuffix(string(b), "\n")
+	if pw == "" {
+		return "", ErrNoPassword
 	}
-	return "", ErrNoPassword
+	return pw, nil
 }
+
+// SavePassword atomically writes the password cache with mode 0600.
+func (c *Client) SavePassword(password string) error {
+	if password == "" {
+		return fmt.Errorf("refusing to cache an empty master password")
+	}
+	f, err := os.CreateTemp(c.Home, ".vault-password-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		return err
+	}
+	if _, err := io.WriteString(f, password+"\n"); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, c.PasswordFile())
+}
+
+// ClearPassword removes the locally cached master password.
+func (c *Client) ClearPassword() error {
+	err := os.Remove(c.PasswordFile())
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
+}
+
+// URL returns the backend base URL.
+func (c *Client) URL() string { return c.Base }
 
 // loadCookie reads the persisted session cookie (name, value).
 func (c *Client) loadCookie() (string, string) {
@@ -295,8 +337,11 @@ func strField(m map[string]any, k string) string {
 // Lock invalidates the server session and removes local state.
 func (c *Client) Lock() error {
 	_, _, err := c.call("POST", "/api/lock", nil)
-	// Local wipe is correct even when the server session already expired.
+	// Local credentials are wiped even when the server session already expired.
 	c.ClearSession()
+	if passwordErr := c.ClearPassword(); err == nil {
+		err = passwordErr
+	}
 	return err
 }
 
@@ -306,16 +351,16 @@ func (c *Client) IsLocked() bool {
 	return err != nil || !s.Unlocked
 }
 
-// EnsureUnlocked unlocks with the cached password when needed.
+// EnsureUnlocked uses the local private password cache only when necessary.
 func (c *Client) EnsureUnlocked() error {
 	if !c.IsLocked() {
 		return nil
 	}
-	p, err := c.Password()
+	pw, err := c.Password()
 	if err != nil {
 		return err
 	}
-	return c.Unlock(p)
+	return c.Unlock(pw)
 }
 
 // List returns entry names (backend sorts them).
@@ -351,6 +396,16 @@ func (c *Client) Has(name string) bool {
 // Get retrieves a secret value (caller must treat it as confidential).
 func (c *Client) Get(name string) (string, error) {
 	_, m, err := c.call("GET", "/api/entries/"+url.PathEscape(name), nil)
+	return getValue(m, err)
+}
+
+// GetForExec resolves one value using the current cookie session.
+func (c *Client) GetForExec(name string) (string, error) {
+	_, m, err := c.call(http.MethodGet, "/api/entries/"+url.PathEscape(name), nil)
+	return getValue(m, err)
+}
+
+func getValue(m map[string]any, err error) (string, error) {
 	if err != nil {
 		return "", err
 	}
@@ -373,7 +428,7 @@ func (c *Client) Delete(name string) error {
 	return err
 }
 
-// ChangePassword rotates the master password and caches the new one.
+// ChangePassword rotates the master password and updates the private cache.
 func (c *Client) ChangePassword(current, next string) error {
 	_, _, err := c.call("POST", "/api/change-password", map[string]string{
 		"current": current,
@@ -383,10 +438,7 @@ func (c *Client) ChangePassword(current, next string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(c.PasswordFile(), []byte(next+"\n"), 0o600); err != nil {
-		return err
-	}
-	return os.Chmod(c.PasswordFile(), 0o600)
+	return c.SavePassword(next)
 }
 
 // Audit returns the last n audit records.

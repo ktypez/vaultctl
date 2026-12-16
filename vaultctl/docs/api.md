@@ -20,6 +20,7 @@ cookie-based (`sid`).
 | POST | `/api/change-password` | session + CSRF | rotate master pw |
 | GET | `/api/audit?n=N` | session | last N audit records |
 
+
 ### Entry metadata
 
 `host`, `tier_min` (`trusted`/`agent`/`service`/`none`, default `agent`) and

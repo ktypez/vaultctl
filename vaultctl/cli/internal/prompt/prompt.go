@@ -1,140 +1,85 @@
-// Package prompt builds huh forms themed to match the hanko ink palette.
+// Package prompt provides masked terminal prompts for secrets.
+//
+// Prompts are written to stderr and input is read with echo disabled
+// (golang.org/x/term), so a secret value never reaches stdout — the data
+// channel scripts and agents consume — and is never echoed back.
 package prompt
 
 import (
+	"bufio"
 	"errors"
+	"fmt"
+	"os"
+	"strings"
 
-	"github.com/charmbracelet/huh"
-	"github.com/charmbracelet/lipgloss"
-
-	"github.com/ktypez/vaultctl/cli/internal/theme"
+	"golang.org/x/term"
 )
 
-// Theme is the vaultctl huh theme: monochrome with one hanko-red accent.
-func Theme() *huh.Theme {
-	t := huh.ThemeBase()
-	red := theme.HankoRed
-	dim := lipgloss.Color("243")
-	faint := lipgloss.Color("238")
-	bright := lipgloss.Color("253")
-
-	t.Focused.Base = t.Focused.Base.BorderForeground(faint)
-	t.Focused.Title = lipgloss.NewStyle().Bold(true).Foreground(bright)
-	t.Focused.Description = lipgloss.NewStyle().Foreground(dim)
-	t.Focused.ErrorIndicator = lipgloss.NewStyle().Foreground(red)
-	t.Focused.ErrorMessage = lipgloss.NewStyle().Foreground(red)
-	t.Focused.SelectSelector = lipgloss.NewStyle().Foreground(red).SetString("◆ ")
-	t.Focused.NextIndicator = lipgloss.NewStyle().Foreground(red)
-	t.Focused.PrevIndicator = lipgloss.NewStyle().Foreground(red)
-	t.Focused.Option = lipgloss.NewStyle().Foreground(bright)
-	t.Focused.TextInput.Cursor = lipgloss.NewStyle().Foreground(red)
-	t.Focused.TextInput.Placeholder = lipgloss.NewStyle().Foreground(faint)
-	t.Focused.TextInput.Prompt = lipgloss.NewStyle().Foreground(red).SetString("› ")
-
-	t.Blurred = t.Focused
-	t.Blurred.Base = t.Blurred.Base.BorderStyle(lipgloss.HiddenBorder())
-	t.Blurred.Title = lipgloss.NewStyle().Foreground(dim)
-	t.Blurred.Option = lipgloss.NewStyle().Foreground(faint)
-	t.Blurred.TextInput.Prompt = lipgloss.NewStyle().Foreground(faint).SetString("› ")
-
-	t.Help.ShortKey = lipgloss.NewStyle().Foreground(bright)
-	t.Help.ShortDesc = lipgloss.NewStyle().Foreground(faint)
-	t.Help.ShortSeparator = lipgloss.NewStyle().Foreground(faint).SetString(" · ")
-	t.Help.FullKey = t.Help.ShortKey
-	t.Help.FullDesc = t.Help.ShortDesc
-	t.Help.FullSeparator = t.Help.ShortSeparator
-	t.Help.Ellipsis = lipgloss.NewStyle().Foreground(faint)
-
-	return t
-}
-
-func run(fields ...huh.Field) error {
-	return huh.NewForm(huh.NewGroup(fields...)).WithTheme(Theme()).Run()
+// masked prompts for one secret value with echo disabled.
+func masked(label string) (string, error) {
+	fmt.Fprint(os.Stderr, label+": ")
+	b, err := term.ReadPassword(int(os.Stdin.Fd()))
+	fmt.Fprintln(os.Stderr)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
 }
 
 // Password prompts for the master password (masked).
 func Password(title string) (string, error) {
-	var pw string
-	err := run(huh.NewInput().
-		Title(title).
-		EchoMode(huh.EchoModePassword).
-		Value(&pw).
-		Validate(func(s string) error {
-			if s == "" {
-				return errors.New("password cannot be empty")
-			}
-			return nil
-		}))
-	return pw, err
-}
-
-// NewPassword prompts twice for a new master password and confirms they match.
-func NewPassword() (string, error) {
-	var pw, again string
-	err := run(
-		huh.NewInput().
-			Title("New master password").
-			Description("There is no recovery. Losing it means losing the vault.").
-			EchoMode(huh.EchoModePassword).
-			Value(&pw).
-			Validate(func(s string) error {
-				if len(s) < 8 {
-					return errors.New("use at least 8 characters")
-				}
-				return nil
-			}),
-		huh.NewInput().
-			Title("Confirm new master password").
-			EchoMode(huh.EchoModePassword).
-			Value(&again).
-			Validate(func(s string) error {
-				if s != pw {
-					return errors.New("passwords do not match")
-				}
-				return nil
-			}),
-	)
-	return pw, err
+	pw, err := masked(title)
+	if err != nil {
+		return "", err
+	}
+	if pw == "" {
+		return "", errors.New("password cannot be empty")
+	}
+	return pw, nil
 }
 
 // Secret prompts for a secret value (masked), used by `set` without a value.
 func Secret(title string) (string, error) {
-	var v string
-	err := run(huh.NewInput().
-		Title(title).
-		EchoMode(huh.EchoModePassword).
-		Value(&v).
-		Validate(func(s string) error {
-			if s == "" {
-				return errors.New("value cannot be empty")
-			}
-			return nil
-		}))
-	return v, err
+	v, err := masked(title)
+	if err != nil {
+		return "", err
+	}
+	if v == "" {
+		return "", errors.New("value cannot be empty")
+	}
+	return v, nil
 }
 
-// Text prompts for a plain (visible) string.
-func Text(title, description string) (string, error) {
-	var v string
-	in := huh.NewInput().Title(title).Value(&v)
-	if description != "" {
-		in = in.Description(description)
+// NewPassword prompts twice for a new master password and confirms they match.
+func NewPassword() (string, error) {
+	fmt.Fprintln(os.Stderr, "There is no recovery. Losing it means losing the vault.")
+	pw, err := masked("New master password")
+	if err != nil {
+		return "", err
 	}
-	err := run(in)
-	return v, err
+	if len(pw) < 8 {
+		return "", errors.New("use at least 8 characters")
+	}
+	again, err := masked("Confirm new master password")
+	if err != nil {
+		return "", err
+	}
+	if again != pw {
+		return "", errors.New("passwords do not match")
+	}
+	return pw, nil
 }
 
 // Confirm asks a yes/no question, defaulting to no.
 func Confirm(title, description string) (bool, error) {
-	var yes bool
-	c := huh.NewConfirm().
-		Title(title).
-		Affirmative("Yes").
-		Negative("No").
-		Value(&yes)
 	if description != "" {
-		c = c.Description(description)
+		fmt.Fprintln(os.Stderr, description)
 	}
-	err := run(c)
-	return yes, err
+	fmt.Fprintf(os.Stderr, "%s [y/N] ", title)
+	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	if err != nil && line == "" {
+		return false, err
+	}
+	answer := strings.TrimSpace(line)
+	return strings.EqualFold(answer, "y") || strings.EqualFold(answer, "yes"), nil
 }

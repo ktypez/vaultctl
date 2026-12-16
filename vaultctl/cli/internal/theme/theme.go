@@ -1,80 +1,74 @@
-// Package theme defines the vaultctl visual language: monochrome ink
-// with a single hanko-red accent (the vermilion seal of a Japanese stamp).
+// Package theme holds the CLI's plain-text rendering helpers.
+//
+// Styles are identity renders: output is the same plain text on a terminal
+// and in a pipe, so nothing here can leak escape codes into scripts, agent
+// context, or transcripts. The Style type is retained so command call sites
+// keep their declarative shape.
 package theme
 
 import (
 	"os"
 	"strconv"
 	"strings"
-
-	"github.com/charmbracelet/lipgloss"
 )
 
-// HankoRed is the vermilion seal ink. Everything else stays monochrome.
-var HankoRed = lipgloss.Color("#E5484D")
+// Style is a no-op text style: Render returns its input unchanged.
+type Style struct{}
+
+// Render returns s unchanged.
+func (Style) Render(s string) string { return s }
+
+// Width is retained for call-site compatibility; it has no effect.
+func (Style) Width(w int) Style { return Style{} }
 
 var (
-	inkDim    = lipgloss.Color("243")
-	inkFaint  = lipgloss.Color("238")
-	inkBright = lipgloss.Color("253")
-	inkWhite  = lipgloss.Color("231")
-)
-
-var (
-	// Name is the product masthead: bold white on hanko red, like a seal.
-	Name = lipgloss.NewStyle().Bold(true).Foreground(inkWhite).
-		Background(HankoRed).Padding(0, 1)
+	// Name is the product masthead.
+	Name = Style{}
 
 	// Title styles command titles.
-	Title = lipgloss.NewStyle().Bold(true).Foreground(inkBright)
+	Title = Style{}
 
 	// Dim is de-emphasized prose.
-	Dim = lipgloss.NewStyle().Foreground(inkDim)
+	Dim = Style{}
 
 	// Faint is barely-there furniture.
-	Faint = lipgloss.NewStyle().Foreground(inkFaint)
+	Faint = Style{}
 
-	// Accent is the hanko-red highlight.
-	Accent = lipgloss.NewStyle().Foreground(HankoRed).Bold(true)
+	// Accent is the highlight.
+	Accent = Style{}
 
 	// Error styles failure output.
-	Error = lipgloss.NewStyle().Bold(true).Foreground(HankoRed)
+	Error = Style{}
 
-	// Ok styles success confirmations (ink, not red — red is for alarms).
-	Ok = lipgloss.NewStyle().Foreground(inkBright).Bold(true)
+	// Ok styles success confirmations.
+	Ok = Style{}
 
 	// Label styles key names in key/value views.
-	Label = lipgloss.NewStyle().Foreground(inkDim)
+	Label = Style{}
 
 	// Key styles keycaps in help text.
-	Key = lipgloss.NewStyle().Bold(true).Foreground(inkBright)
+	Key = Style{}
 
-	// Rule renders the hanko-red divider.
-	Rule = lipgloss.NewStyle().Foreground(HankoRed)
+	// Rule renders the divider.
+	Rule = Style{}
 
-	// Panel is the boxed surface for banner output.
-	Panel = lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(inkFaint).
-		Padding(1, 2)
+	// Panel is retained for call-site compatibility.
+	Panel = Style{}
 
 	// Entry marks list items.
-	Entry = lipgloss.NewStyle().Foreground(inkBright)
+	Entry = Style{}
 
 	// BulletDot is the list bullet.
-	BulletDot = lipgloss.NewStyle().Foreground(HankoRed)
+	BulletDot = Style{}
 )
 
-// Banner returns the one-line masthead: seal + name + tagline.
+// Banner returns the one-line masthead: name + tagline.
 func Banner() string {
-	return lipgloss.JoinHorizontal(lipgloss.Center,
-		Name.Render("vaultctl"),
-		"  ",
-		Dim.Render("zero-knowledge credentials vault"),
-	)
+	return Name.Render("vaultctl") + "  " +
+		Dim.Render("zero-knowledge credentials vault")
 }
 
-// RuleLine renders a hanko-red horizontal rule of the given width.
+// RuleLine renders a horizontal rule of the given width.
 func RuleLine(w int) string {
 	if w < 8 {
 		w = 8
@@ -82,7 +76,7 @@ func RuleLine(w int) string {
 	return Rule.Render(strings.Repeat("─", w))
 }
 
-// Bullets renders a hanko-marked list of names.
+// Bullets renders a marked list of names.
 func Bullets(names []string) string {
 	if len(names) == 0 {
 		return Dim.Render("no entries yet — add one with ") +

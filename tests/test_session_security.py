@@ -108,6 +108,5 @@ class SessionSecurityTests(unittest.TestCase):
         self.assertEqual(status.status_code, 200)
         self.assertFalse(status.get_json()["unlocked"])
 
-
 if __name__ == "__main__":
     unittest.main()
