@@ -10,7 +10,7 @@ cookie-based (`sid`).
 | ------ | ---- | ---- | ------- |
 | GET | `/api/status` | none | `{initialized, unlocked, csrf?}` (csrf present when unlocked) |
 | POST | `/api/setup` | none | first-time init `{password, confirm}` |
-| POST | `/api/unlock` | none | open session `{password, remember?}` → `{ok, csrf}` |
+| POST | `/api/unlock` | none | open session `{password}` → `{ok, csrf}` |
 | POST | `/api/lock` | session + CSRF | close session |
 | GET | `/api/entries` | session | list `{entries: [name], meta: {name: {host, tier_min, needs_approval}}}` |
 | GET | `/api/entries/<name>` | session | read one value `{name, value}` |
@@ -19,7 +19,6 @@ cookie-based (`sid`).
 | DELETE | `/api/entries/<name>` | session + CSRF | remove one |
 | POST | `/api/change-password` | session + CSRF | rotate master pw |
 | GET | `/api/audit?n=N` | session | last N audit records |
-
 
 ### Entry metadata
 

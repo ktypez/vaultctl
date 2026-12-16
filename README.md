@@ -35,8 +35,8 @@ cd vaultctl
 VAULT_REAL=1 ./run.sh --daemon  # the real encrypted store
 ```
 
-Set the master password on first run (`vaultctl` will prompt, or use
-`POST /api/setup`), then:
+Initialize the vault once through `POST /api/setup` using a trusted local
+client. Then use the CLI:
 
 ```bash
 vaultctl status                       # initialized / unlocked?
@@ -45,7 +45,9 @@ vaultctl set MY_TOKEN                 # omit the value → masked prompt
 printf '%s' "$TOKEN" | vaultctl set MY_TOKEN --stdin   # value via stdin, never argv
 vaultctl get NOUS_API_KEY             # print to stdout (trusted shells only)
 vaultctl delete MY_TOKEN              # remove (confirms on a TTY; --force to skip)
-vaultctl unlock / lock                # open / wipe a 30-minute session
+vaultctl unlock                       # masked prompt; opens a 30-minute session
+vaultctl unlock --remember            # also cache locally at mode 0600
+vaultctl lock                         # lock and clear local session/password cache
 vaultctl audit 50                     # last 50 access decisions (never values)
 vaultctl change-password              # rotate the master password
 vaultctl unlock --remember          # optionally cache privately for agent exec
@@ -139,10 +141,11 @@ All optional, via environment variables:
 
 ```bash
 ./vaultctl/deploy.sh                  # rsync source → ~/.local/share/vaultctl, build+install CLI
-sudo systemctl restart vaultctl       # then manage as usual
 ```
 
-`deploy.sh` runs `install.sh`, which installs `vaultctl.service`. See
+`deploy.sh` installs and restarts `vaultctl.service`; it also stops and removes
+the retired web and gateway units if present. Vault data and backup units are
+preserved. See
 [`vaultctl/docs/deployment.md`](vaultctl/docs/deployment.md).
 
 ## Encrypted offsite backups
@@ -170,8 +173,8 @@ Full guide: [`vaultctl/docs/backup.md`](vaultctl/docs/backup.md).
   shells and human terminals only.
 - **Not contained:** output masking is not containment (a hostile child can
   re-encode a value it was given); anything running as your user — including
-  an agent with a shell — can read `~/.vault-password` if it is cached. The OS user is the
-  trust boundary. Details: [`vaultctl/docs/security.md`](vaultctl/docs/security.md).
+  an agent with a shell — can read `~/.vault-password` if it is cached. The OS
+  user is the trust boundary. Details: [`vaultctl/docs/security.md`](vaultctl/docs/security.md).
 
 ## Repository layout
 
@@ -187,7 +190,7 @@ vaultctl/                  # the store + CLI + docs
 ├── build-cli.sh           # build the Go binary (+ --install onto PATH)
 ├── deploy.sh              # source → service root (+ build/install the CLI)
 ├── install.sh             # installs the systemd unit
-├── install-agent.sh       # installs the agent skill + AGENTS.md rules + permissions
+├── install-agent.sh       # installs the agent skill + managed AGENTS.md rules
 ├── install-backup.sh      # installs the offsite backup engine + weekly timer
 └── vaultctl-db-backup     # encrypted offsite snapshot engine
 tests/                     # Python unittest suite (store API + session security)

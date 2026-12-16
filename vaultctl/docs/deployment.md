@@ -13,9 +13,7 @@ copy to a service root, and let systemd manage it.
 ## Deploy
 
 ```bash
-./deploy.sh                  # rsyncs source → service root (excl. .git, data, cli build)
-# then manage the service:
-sudo systemctl restart vaultctl
+./vaultctl/deploy.sh         # sync, build/install CLI, install unit and restart service
 ```
 
 `deploy.sh` also builds the Go CLI (`build-cli.sh`) and installs it onto
@@ -23,6 +21,12 @@ sudo systemctl restart vaultctl
 deploy updates both the service and the client. Build the binary alone with
 `./build-cli.sh` (or `--install` to put it on PATH). A Go toolchain is needed
 on the machine that runs `deploy.sh`.
+
+The installer stops and removes the retired `vaultweb`, `vaultgw`, and
+`vaultgw-serve` system units if present. It leaves `data/` and the separate
+backup units untouched. A service restart clears in-memory sessions; if no
+private password cache exists, run `vaultctl unlock --remember` interactively
+to restore convenient CLI access.
 
 ## Service management
 
