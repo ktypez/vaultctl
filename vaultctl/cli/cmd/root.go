@@ -68,7 +68,6 @@ func init() {
 		execCmd,
 		auditCmd,
 		copyCmd,
-		uiCmd,
 		versionCmd,
 	)
 }

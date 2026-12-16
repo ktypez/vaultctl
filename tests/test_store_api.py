@@ -1,9 +1,9 @@
-"""Tests for the store's entry-metadata surface used by the web console.
+"""Tests for the store's entry-metadata surface.
 
-Covers the non-secret gateway metadata (host pin, minimum tier, approval flag)
-that lives beside each ciphertext (docs/gateway.md §5): it must be visible in
-the list, editable without resending the value, and preserved by value
-updates and password rotation.
+Covers the non-secret entry metadata (host pin, minimum tier, approval flag)
+that lives beside each ciphertext: it must be visible in the list, editable
+without resending the value, and preserved by value updates and password
+rotation.
 
 Run with: python -m unittest discover -s tests
 """
@@ -24,8 +24,6 @@ class StoreEntriesApiTests(unittest.TestCase):
             "AUDIT_PATH": vault.AUDIT_PATH,
             "ITERATIONS": vault.ITERATIONS,
             "COOKIE_SECURE": vault.COOKIE_SECURE,
-            "INTERNAL_SOCKET": vault.INTERNAL_SOCKET,
-            "INTERNAL_TOKEN_FILE": vault.INTERNAL_TOKEN_FILE,
         }
         vault.DATA_DIR = self.tmp.name
         vault.VAULT_PATH = os.path.join(self.tmp.name, "credentials.enc")
@@ -33,8 +31,6 @@ class StoreEntriesApiTests(unittest.TestCase):
         vault.AUDIT_PATH = os.path.join(self.tmp.name, "audit.jsonl")
         vault.ITERATIONS = 1_000
         vault.COOKIE_SECURE = False
-        vault.INTERNAL_SOCKET = os.path.join(self.tmp.name, "internal.sock")
-        vault.INTERNAL_TOKEN_FILE = os.path.join(self.tmp.name, "internal.token")
         vault._sessions.clear()
 
         self.client = vault.app.test_client()

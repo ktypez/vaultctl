@@ -10,13 +10,6 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
 ReadWritePaths=/home/admin/.local/share/vaultctl/data
-# Runtime dir holds the internal gateway socket + bearer token. It is shared
-# with the `vaultgw` group so the split gateway (vaultgw.service) can reach it
-# without sharing the store's uid (docs/gateway.md §7, §15). The directory is
-# world-traversable but not writable; secrecy comes from the 0660 socket and
-# 0640 token (group `vaultgw`), not the directory mode.
-RuntimeDirectory=vaultctl
-RuntimeDirectoryMode=0755
 User=admin
 Group=admin
 WorkingDirectory=/home/admin/.local/share/vaultctl
@@ -25,24 +18,6 @@ Environment="VAULT_HOST=127.0.0.1"
 Environment="VAULT_COOKIE_SECURE=0"
 Environment="VAULT_PORT=8787"
 Environment="VAULT_DATA_DIR=/home/admin/.local/share/vaultctl/data"
-# Expose the internal gateway surface (unix socket, docs/gateway.md §4.1).
-Environment="VAULT_INTERNAL=1"
-Environment="VAULT_INTERNAL_SOCKET=/run/vaultctl/internal.sock"
-Environment="VAULT_INTERNAL_TOKEN_FILE=/run/vaultctl/internal.token"
-# uid split: share socket 0660 / token 0640 with the gateway's group, `vaultgw`.
-Environment="VAULT_INTERNAL_SOCKET_MODE=660"
-Environment="VAULT_INTERNAL_TOKEN_MODE=640"
-Environment="VAULT_INTERNAL_SOCKET_GROUP=vaultgw"
-# Service unlock (P3): read the master password once at start from a systemd
-# credential, so the gateway works without a browser session and the store is
-# not left relying on an expiring session key. Provision the source file first
-# (root-owned, no group/other bits — the store refuses an insecure file):
-#
-#   sudo install -d -m 0700 /etc/vaultctl
-#   sudo install -m 0400 /dev/stdin /etc/vaultctl/master_password   # paste password
-#
-LoadCredential=master_password:/etc/vaultctl/master_password
-Environment="VAULT_UNLOCK_CREDENTIAL=%d/master_password"
 ExecStart=/home/admin/.local/share/vaultctl/venv/bin/python /home/admin/.local/share/vaultctl/app.py
 Restart=on-failure
 RestartSec=3

@@ -15,16 +15,14 @@
   its stdout/stderr. The masking is unconditional, so a redirected
   `vaultctl exec ... > log.txt` cannot leak the value; it never reaches an
   agent's context, a transcript, or a log. `vaultctl get` still prints
-  plaintext and is intended for trusted shells only. `vaultctl copy` puts a
-  value on the clipboard over OSC52; treat the clipboard as readable by other
-  processes until you overwrite it.
+  plaintext and is intended for trusted shells only.
 - **Auditability.** Every unlock, list, get, set, and delete is appended to
   `data/audit.jsonl` (mode `0600`) with the decision and reason — never the
   value — so access attempts are reviewable after the fact.
 
 ## What vaultctl does *not* protect against
 
-- **Single-uid mode is not a boundary.** The broker (and `vaultctl`) run as
+- **Single-uid mode is not a boundary.** `vaultctl` runs as
   your user. Anything else running as you — including an agent with a shell —
   can read `~/.vault-password`, the cookie files, or the vault file directly.
   vaultctl assumes the OS user is the trust boundary.

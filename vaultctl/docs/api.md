@@ -20,38 +20,18 @@ cookie-based (`sid`).
 | POST | `/api/change-password` | session + CSRF | rotate master pw |
 | GET | `/api/audit?n=N` | session | last N audit records |
 
-### Entry metadata (for the gateway)
+### Entry metadata
 
 `host`, `tier_min` (`trusted`/`agent`/`service`/`none`, default `agent`) and
 `needs_approval` are optional fields on `POST /api/entries`. They are kept
-across updates unless explicitly overwritten, and drive the credentials
-gateway's host-pinning and tier policy (see [Credentials gateway](gateway.md)).
-They are metadata only — never returned by the internal metadata route.
+across updates unless explicitly overwritten. They are metadata only and
+never contain secret values.
 
 `PATCH /api/entries/<name>` edits only that metadata without re-sending the
 secret: a non-empty `host`/`tier_min` sets it, an empty string clears it, and an
 explicit `needs_approval` sets or clears the flag. It returns the resulting
 `{ok, name, host, tier_min, needs_approval}`. Password rotation preserves this
 metadata.
-
-## Internal surface (gateway only)
-
-A separate HTTP surface over a unix socket (`VAULT_INTERNAL_SOCKET`,
-default `$VAULT_DATA_DIR/internal.sock`), bound to `0600` inside the `0700`
-data dir and authenticated with a bearer token (`X-Store-Token`, read from
-`VAULT_INTERNAL_TOKEN_FILE`, a `0600` file). Enabled with `VAULT_INTERNAL=1`.
-It is **not** part of the browser API: no cookies, no CSRF.
-
-| Method | Path | Auth | Purpose |
-| ------ | ---- | ---- | ------- |
-| GET | `/internal/health` | token | `{ok, unlocked}` |
-| GET | `/internal/entries` | token | metadata only — `name, host, tier_min, needs_approval` |
-| GET | `/internal/materialize?entry=N` | token | `{name, value}` while unlocked; `423` when locked, `404` unknown, `403` out of scope |
-
-`VAULT_INTERNAL_SCOPE` is an optional comma-separated glob allow-list of entry
-names the gateway may materialize (empty = all). Materialization is audited
-(`action=materialize`, `detail.consumer=gateway`); values are never written to
-the audit log.
 
 ## Errors
 
@@ -76,7 +56,7 @@ the audit log.
 }
 ```
 
-`action` ∈ {setup, unlock, lock, list, get, set, meta, delete, materialize}.
+`action` ∈ {setup, unlock, lock, list, get, set, meta, delete}.
 `decision` ∈ {allow, deny}. `reason` ∈ {ok, locked, not_found,
 decrypt_failed, bad_password, auth, created, out_of_scope, bad_request, …}.
 Secret values are **never** included.

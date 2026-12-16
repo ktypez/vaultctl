@@ -10,10 +10,6 @@ data/
 sessions.json
 *.log
 
-# Web UI deps
-vaultctl/web/node_modules/
-vaultctl/web/dist/
-
 # Agent skills are source documentation; do not ignore skills/SKILL.md
 
 # Go CLI build artifacts

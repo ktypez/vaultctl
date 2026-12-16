@@ -37,11 +37,6 @@ from flask import (
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives.asymmetric.x25519 import (
-    X25519PrivateKey,
-    X25519PublicKey,
-)
-from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 # --------------------------------------------------------------------------- #
 # Configuration
@@ -70,42 +65,13 @@ AUDIT_PATH = os.path.join(DATA_DIR, "audit.jsonl")
 AUDIT_MAX_READ = 1000
 COOKIE_SECURE = os.environ.get("VAULT_COOKIE_SECURE", "0").lower() in ("1", "true", "yes")
 
-# Internal surface for the credentials gateway (see docs/gateway.md §4.1).
-# A unix-socket HTTP API over which the gateway pulls metadata and materializes
-# values. Off by default; enabled with VAULT_INTERNAL=1 (the systemd unit sets
-# it). Guarded by a 0600 bearer-token file and filesystem permissions.
-INTERNAL_ENABLED = os.environ.get("VAULT_INTERNAL", "0").lower() in ("1", "true", "yes")
-INTERNAL_SOCKET = os.environ.get(
-    "VAULT_INTERNAL_SOCKET", os.path.join(DATA_DIR, "internal.sock"))
-INTERNAL_TOKEN_FILE = os.environ.get(
-    "VAULT_INTERNAL_TOKEN_FILE", os.path.join(DATA_DIR, "internal.token"))
-# Optional glob allow-list of entry names the gateway may materialize
-# (empty = all entries). Comma-separated, e.g. "OPENROUTER_*,NOUS_*".
-INTERNAL_SCOPE = [p for p in os.environ.get("VAULT_INTERNAL_SCOPE", "").split(",") if p.strip()]
-# Socket permissions. 0600 works when store and gateway share a uid; with the
-# P3 uid split, set mode 0660 and a group (name or numeric gid) the gateway is
-# in, e.g. VAULT_INTERNAL_SOCKET_MODE=660 VAULT_INTERNAL_SOCKET_GROUP=vaultgw.
-INTERNAL_SOCKET_MODE = int(os.environ.get("VAULT_INTERNAL_SOCKET_MODE", "600"), 8)
-INTERNAL_SOCKET_GROUP = os.environ.get("VAULT_INTERNAL_SOCKET_GROUP", "").strip()
-# The bearer-token file the gateway reads. Same treatment as the socket: 0600
-# for a shared uid, 0640 + a group for the P3 uid split.
-INTERNAL_TOKEN_MODE = int(os.environ.get("VAULT_INTERNAL_TOKEN_MODE", "600"), 8)
-# Service unlock (P3): a 0400 file holding the master password, read once at
-# start so the store can serve the gateway without a browser session. Under
-# systemd this is a LoadCredential file, e.g.
-# VAULT_UNLOCK_CREDENTIAL=$CREDENTIALS_DIRECTORY/master_password.
-UNLOCK_CREDENTIAL = os.environ.get("VAULT_UNLOCK_CREDENTIAL", "").strip()
-_internal_server = None
-# Key derived from the service credential, held only in RAM. Never logged.
-_service_key = None
-
 MIN_PASSWORD_LEN = 8
 MAX_FAIL_BEFORE_DELAY = 5
 DELAY_CAP = 10.0
 
 VERIFIER_PLAINTEXT = b"credentials-vault::unlock::ok\x00END"
 
-# Entry names must be storable and routable: the web UI and the Go CLI share
+# Entry names must be storable and routable: the Go CLI shares
 # this contract (CLI: client.ValidName — regex ^[A-Za-z0-9_.\-]+$, 1-128 chars).
 NAME_RE = re.compile(r"[A-Za-z0-9_.\-]+")
 INVALID_NAME_MSG = "invalid name: use letters, numbers, . - _ (1-128 chars)"
@@ -386,211 +352,6 @@ def audit(action: str, name: str, decision: str, reason: str, detail=None) -> No
 
 
 # ---------------------------------------------------------------------------
-# Internal surface (store side) — the gateway's only entry point
-# ---------------------------------------------------------------------------
-def _credential_is_private(path: str, st) -> bool:
-    """Whether a credential file is safe to read for service unlock (P3).
-
-    A credential must never be world-readable/-writable, nor writable by its
-    group. systemd's ``LoadCredential=`` delivers the file at mode ``0440``
-    inside a private ``0700`` tmpfs, with an ACL granting *only* the service
-    user read access — the group-read bit there is systemd's, not a leak, so we
-    accept it when the file lives in ``$CREDENTIALS_DIRECTORY`` and is otherwise
-    gated by the directory. Anywhere else we require owner-only access.
-    """
-    if st.st_mode & (0o007 | 0o020):
-        return False
-    cred_dir = os.environ.get("CREDENTIALS_DIRECTORY", "")
-    if cred_dir and os.path.dirname(os.path.abspath(path)) == os.path.abspath(cred_dir):
-        return True
-    return not (st.st_mode & 0o077)
-
-
-def try_service_unlock() -> bool:
-    """Unlock the store from a credential file, once, at start (P3).
-
-    The file holds the master password and must be private (see
-    ``_credential_is_private``) — normally it is systemd's ``LoadCredential=``.
-    The password is read, used to derive and verify the key, then dropped; only
-    the derived key stays in RAM. Any failure leaves the store **locked** (fail
-    closed).
-    """
-    global _service_key
-    path = UNLOCK_CREDENTIAL
-    if not path:
-        return False
-    try:
-        st = os.stat(path)
-    except OSError as exc:
-        app.logger.warning("service credential unavailable (%s); staying locked", exc)
-        audit("service_unlock", "*", "deny", "credential_unavailable")
-        return False
-    if not _credential_is_private(path, st):
-        app.logger.warning("service credential %s is not private; refusing", path)
-        audit("service_unlock", "*", "deny", "credential_insecure")
-        return False
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            password = f.read().rstrip("\r\n")
-        vault = load_vault()
-        key = derive_key(password, bytes.fromhex(vault["salt"]),
-                         vault.get("iterations", ITERATIONS))
-        pt = decrypt(key, bytes.fromhex(vault["verifier"]["nonce"]),
-                     bytes.fromhex(vault["verifier"]["ct"]))
-        ok = hmac.compare_digest(pt, VERIFIER_PLAINTEXT)
-    except Exception:
-        ok = False
-    finally:
-        password = None
-    if not ok:
-        app.logger.warning("service credential did not unlock the vault")
-        audit("service_unlock", "*", "deny", "bad_password")
-        return False
-    _service_key = key
-    audit("service_unlock", "*", "allow", "ok")
-    return True
-
-
-def live_key():
-    """Return the derived key from a service unlock or any live session.
-
-    Service mode: a key derived from the start-up credential (P3) outlives
-    browser sessions, so the gateway keeps working without one. Failing that,
-    any live browser session provides the key. The internal surface is never
-    bound to a browser session, only to the (filesystem + bearer-token)
-    gateway boundary.
-    """
-    if _service_key is not None:
-        return _service_key
-    with _sessions_lock:
-        now = time.time()
-        for s in _sessions.values():
-            if s["expires"] >= now:
-                return s["key"]
-    return None
-
-
-def _internal_entries():
-    try:
-        return load_vault()["entries"]
-    except Exception:
-        return {}
-
-
-def _internal_materialize(name):
-    """Return (status, payload) for /internal/materialize. Never raises."""
-    key = live_key()
-    if key is None:
-        return 423, {"error": "locked"}
-    entry = _internal_entries().get(name)
-    if not entry:
-        return 404, {"error": "not found"}
-    try:
-        value = decrypt(key, bytes.fromhex(entry["nonce"]),
-                        bytes.fromhex(entry["ct"]))
-    except Exception:
-        return 500, {"error": "decryption failed"}
-    return 200, {"name": name, "value": value.decode("utf-8", "replace")}
-
-
-# --- v2 envelope re-wrap (docs/gateway.md §4.1) ---------------------------- #
-# The store only ever *wraps* to the gateway's X25519 public key; it never holds
-# the matching private key, so a compromise after re-wrap cannot open the
-# envelopes. The blob format must match vaultgw/envelope.py.
-_ENVELOPE_VERSION = 0x01
-_ENVELOPE_INFO = b"vaultgw-envelope-v1"
-
-
-def _envelope_wrap(public_raw: bytes, plaintext: bytes) -> bytes:
-    ephemeral = X25519PrivateKey.generate()
-    ephemeral_pub = ephemeral.public_key().public_bytes_raw()
-    shared = ephemeral.exchange(X25519PublicKey.from_public_bytes(public_raw))
-    key = HKDF(algorithm=hashes.SHA256(), length=32, salt=None,
-               info=_ENVELOPE_INFO).derive(shared)
-    nonce = secrets.token_bytes(NONCE_LEN)
-    ct = AESGCM(key).encrypt(nonce, plaintext, ephemeral_pub)
-    return bytes([_ENVELOPE_VERSION]) + ephemeral_pub + nonce + ct
-
-
-def _internal_rewrap(names, recipient_hex):
-    """Return ``{name: hex_blob}`` re-encrypted to the gateway's public key.
-
-    Only while unlocked; each value is decrypted with the live key and
-    immediately re-wrapped. A name that cannot be read is omitted (the gateway
-    reports it as a failed re-wrap) rather than aborting the whole batch.
-    """
-    key = live_key()
-    if key is None:
-        return {}
-    try:
-        recipient = bytes.fromhex(recipient_hex)
-    except (ValueError, TypeError):
-        return {}
-    if len(recipient) != 32:
-        return {}
-    entries = _internal_entries()
-    out = {}
-    for name in names:
-        entry = entries.get(name)
-        if not entry:
-            continue
-        try:
-            value = decrypt(key, bytes.fromhex(entry["nonce"]),
-                            bytes.fromhex(entry["ct"]))
-            out[name] = _envelope_wrap(recipient, value).hex()
-        except Exception:
-            continue
-    return out
-
-
-def start_internal_api():
-    """Bind the internal gateway surface and serve it on a daemon thread."""
-    global _internal_server
-    if _internal_server is not None:
-        return _internal_server
-    try:
-        from . import internal_api
-    except ImportError:  # running as a script (python app.py)
-        import internal_api
-    socket_gid = None
-    if INTERNAL_SOCKET_GROUP:
-        try:
-            if INTERNAL_SOCKET_GROUP.isdigit():
-                socket_gid = int(INTERNAL_SOCKET_GROUP)
-            else:
-                import grp
-                socket_gid = grp.getgrnam(INTERNAL_SOCKET_GROUP).gr_gid
-        except (KeyError, OSError):
-            app.logger.warning("unknown internal socket group %r; not chgrp-ing",
-                               INTERNAL_SOCKET_GROUP)
-    _internal_server = internal_api.start(
-        socket_path=INTERNAL_SOCKET,
-        token_file=INTERNAL_TOKEN_FILE,
-        consumer="gateway",
-        allow=INTERNAL_SCOPE,
-        entries_fn=_internal_entries,
-        materialize_fn=_internal_materialize,
-        unlocked_fn=lambda: live_key() is not None,
-        audit_fn=audit,
-        rewrap_fn=_internal_rewrap,
-        socket_mode=INTERNAL_SOCKET_MODE,
-        socket_gid=socket_gid,
-        token_mode=INTERNAL_TOKEN_MODE,
-        token_gid=socket_gid,
-    )
-    app.logger.info("internal gateway surface on %s", INTERNAL_SOCKET)
-    return _internal_server
-
-
-def stop_internal_api():
-    global _internal_server
-    if _internal_server is not None:
-        _internal_server.shutdown()
-        _internal_server.server_close()
-        _internal_server = None
-
-
-# ---------------------------------------------------------------------------
 # Routes: audit (read-only, never contains values)
 # ---------------------------------------------------------------------------
 @app.get("/api/audit")
@@ -624,12 +385,11 @@ def api_audit():
 
 
 # ---------------------------------------------------------------------------
-# Routes: UI (removed — backend is API-only; web UI lives in vaultctl-web/ (optional))
+# Routes: service info (backend is API-only)
 # ---------------------------------------------------------------------------
 @app.get("/")
 def index():
-    return jsonify({"service": "vaultctl", "ui": "http://127.0.0.1:8788",
-                    "api": "/api/status"}), 200
+    return jsonify({"service": "vaultctl", "api": "/api/status"}), 200
 
 
 @app.get("/settings")
@@ -732,7 +492,7 @@ def api_status():
 # Routes: entries
 # --------------------------------------------------------------------------- #
 def entry_meta(entry: dict) -> dict:
-    """Non-secret gateway metadata for one entry (see docs/gateway.md §5)."""
+    """Non-secret metadata for one entry."""
     return {
         "host": entry.get("host"),
         "tier_min": entry.get("tier_min"),
@@ -789,7 +549,7 @@ def put_entry():
     created = name not in vault["entries"]
     nonce, ct = encrypt(s["key"], str(value).encode("utf-8"))
     entry = {"nonce": nonce.hex(), "ct": ct.hex()}
-    # Optional gateway metadata (see docs/gateway.md §5). Kept across updates
+    # Optional entry metadata. Kept across updates
     # unless explicitly overwritten, so the store stays the source of truth.
     prev = vault["entries"].get(name, {})
     for field in ("host", "tier_min"):
@@ -809,7 +569,7 @@ def put_entry():
 
 @app.patch("/api/entries/<name>")
 def patch_entry(name):
-    """Update only an entry's gateway metadata, leaving its value untouched.
+    """Update only an entry's metadata, leaving its value untouched.
 
     Unlike ``POST /api/entries`` this does not require the secret value, so the
     UI can toggle host-pinning / tier / approval without re-sending (or even
@@ -908,8 +668,8 @@ def change_password():
         plain = decrypt(s["key"], bytes.fromhex(e["nonce"]), bytes.fromhex(e["ct"]))
         nn, nctk = encrypt(new_key, plain)
         entry = {"nonce": nn.hex(), "ct": nctk.hex()}
-        # Re-encryption must not drop the non-secret gateway metadata that sits
-        # beside the ciphertext (§5): host pin, minimum tier and the approval
+        # Re-encryption must not drop the non-secret entry metadata that sits
+        # beside the ciphertext: host pin, minimum tier and the approval
         # flag are orthogonal to the key and would otherwise be silently lost.
         for field in ("host", "tier_min", "needs_approval"):
             if field in e:
@@ -970,11 +730,4 @@ except OSError:
 
 if __name__ == "__main__":
     print(f"vaultctl on http://{HOST}:{PORT}  (vault: {VAULT_PATH})")
-    if UNLOCK_CREDENTIAL:
-        if try_service_unlock():
-            print("store unlocked from service credential")
-        else:
-            print("service credential did not unlock the store; staying locked")
-    if INTERNAL_ENABLED:
-        start_internal_api()
     app.run(host=HOST, port=PORT, debug=False, threaded=True)
