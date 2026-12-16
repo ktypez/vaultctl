@@ -4,10 +4,15 @@
 # Data lives in $VAULTCTL_SERVICE_ROOT/data and is never touched by this script.
 set -euo pipefail
 
-SRC="$(cd "$(dirname "$0")" && pwd)"
+SRC="$(cd "$(dirname "$0")" && pwd)"                 # .../vaultctl
+REPO="$(cd "$SRC/.." && pwd)"                        # repo root (holds vaultgw/)
 DST="${VAULTCTL_SERVICE_ROOT:-$HOME/.local/share/vaultctl}"
 
 mkdir -p "$DST"
+# 'vaultgw' + docs/gateway.md are shipped by the gateway deploy (master
+# deploy.sh block below) or installed manually; never let this rsync delete
+# them — without vaultgw/*.py the vaultgw units fail with
+# "No module named vaultgw.__main__" and flap (Dec 2026 incident).
 rsync -a --delete \
   --exclude '.git' \
   --exclude 'node_modules' \
@@ -15,7 +20,21 @@ rsync -a --delete \
   --exclude 'data' \
   --exclude 'venv' \
   --exclude 'cli/vaultctl' \
+  --exclude 'vaultgw' \
+  --exclude '/docs/gateway.md' \
   "$SRC/" "$DST/"
+
+# `rsync -a` mirrors the source directory mode, and a mode change resets the
+# POSIX ACL mask. Keep the service root group-traversable so supplementary
+# readers (the gateway user) can still reach their code after a deploy.
+chmod g+rx "$DST" 2>/dev/null || true
+
+# The gateway is a sibling package at the repo root; ship it into the service
+# root so `python -m vaultgw` (the systemd units' ExecStart) resolves.
+if [ -d "$REPO/vaultgw" ]; then
+  rsync -a --delete --exclude '__pycache__' "$REPO/vaultgw/" "$DST/vaultgw/"
+  echo "deployed gateway: $REPO/vaultgw -> $DST/vaultgw"
+fi
 
 mkdir -p "$DST/data/logs"
 echo "deployed: $SRC -> $DST"
