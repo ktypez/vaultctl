@@ -30,6 +30,8 @@ jobs:
           mkdir -p "$HOME/.local/blood"
           tar -xzf "/tmp/$archive" -C "$HOME/.local/blood"
           echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+      - name: Fetch dependencies
+        run: blood pkg fetch
       - name: blood check
         run: blood --version && blood check
       - name: blood test
