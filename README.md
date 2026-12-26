@@ -178,8 +178,9 @@ Full guide: [`vaultctl/docs/backup.md`](vaultctl/docs/backup.md).
   an agent with a shell — can read `~/.vault-password` if it is cached. The OS
   user is the trust boundary. Details: [`vaultctl/docs/security.md`](vaultctl/docs/security.md).
 - **Toolchain:** Blood crypto (`std.crypto`) is pre-1.0 and unaudited. The
-  format is compatible with the previous Python implementation, which remains
-  the rollback path (`vaultctl-python.service` on this host).
+  format is compatible with the previous Python implementation (still in git
+  history at `e7b6fd4`), so a fallback store can always be rebuilt from source
+  without any data step.
 
 ## Repository layout
 

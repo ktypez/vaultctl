@@ -46,15 +46,15 @@ its own `data/` directory, so the production service never executes out of a
 dev checkout. `ExecStart` runs the same `~/.local/bin/vaultctl` binary with
 the `server` argument.
 
-## Rollback to the Python store (this host)
+## Rollback (this host)
 
-The pre-Blood Python unit is kept as `vaultctl-python.service` and a stamped
-backup at `/etc/systemd/system/vaultctl.service.bak-*`. To fall back:
+The pre-Blood Python implementation was removed from this host after the
+migration passed its soak tests. If a rollback is ever needed, check out the
+last pre-Blood commit (`e7b6fd4`), reinstall the Python unit, and restart:
 
 ```bash
-sudo cp /etc/systemd/system/vaultctl.service.bak-<stamp> /etc/systemd/system/vaultctl.service
-sudo systemctl daemon-reload
-sudo systemctl restart vaultctl.service
+sudo systemctl stop vaultctl.service
+sudo systemctl start vaultctl-python.service   # reinstalled from e7b6fd4
 ```
 
 The vault file format is identical between implementations, so no data step is
