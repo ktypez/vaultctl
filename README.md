@@ -4,12 +4,13 @@
 
 **A zero-knowledge, password-gated credentials vault for your local network.**
 
-Secrets encrypted at rest (AES-256-GCM, PBKDF2-derived keys). Nothing leaves
-your machine. One small Flask store plus a `vaultctl` CLI — for humans in a
-terminal and for agents through `vaultctl exec`, so a secret never has to be
-printed, logged, or handed to a model.
+Secrets encrypted at rest (AES-256-GCM, PBKDF2-HMAC-SHA256, 600k iterations).
+Nothing leaves your machine. One Blood binary is both the store and the
+`vaultctl` CLI — for humans in a terminal and for agents through
+`vaultctl exec`, so a secret never has to be printed, logged, or handed to a
+model.
 
-*Self-hosted · No accounts · No telemetry*
+*Self-hosted · No accounts · No telemetry · Written in [Blood](https://github.com/anomalyco/blood)*
 
 </div>
 
@@ -19,8 +20,8 @@ printed, logged, or handed to a model.
 
 | Component | What it is | Where |
 | --- | --- | --- |
-| **store** | Flask API + encrypted `credentials.enc`. The only holder of the master key. | `vaultctl/` |
-| **`vaultctl` CLI** | One static Go binary: status/list/get/set/delete/unlock/lock/audit/change-password/exec. | `vaultctl/cli/` |
+| **store** | Blood HTTP service + encrypted `credentials.enc`. The only holder of the master key. | `vaultctl/blood/` |
+| **`vaultctl` CLI** | The same binary: status/list/get/set/delete/unlock/lock/audit/change-password/exec. | `vaultctl/blood/` |
 | **agent skill** | Mandatory usage rules for agents (silent consumption, forget-after-save) + installer. | `skills/vaultctl/`, `vaultctl/install-agent.sh` |
 
 > ⚠️ If you lose the master password, the data is gone. That is not a bug —
@@ -30,9 +31,8 @@ printed, logged, or handed to a model.
 
 ```bash
 cd vaultctl
-./build-cli.sh --install        # Go CLI → ~/.local/bin/vaultctl
-./run.sh --daemon               # store on 127.0.0.1:8787 (mock by default)
-VAULT_REAL=1 ./run.sh --daemon  # the real encrypted store
+./blood/build.sh --install        # Blood binary → ~/.local/bin/vaultctl
+vaultctl server                   # store on 127.0.0.1:8787 (or via systemd)
 ```
 
 Initialize the vault once through `POST /api/setup` using a trusted local
@@ -41,16 +41,14 @@ client. Then use the CLI:
 ```bash
 vaultctl status                       # initialized / unlocked?
 vaultctl list                         # entry names (never values)
-vaultctl set MY_TOKEN                 # omit the value → masked prompt
-printf '%s' "$TOKEN" | vaultctl set MY_TOKEN --stdin   # value via stdin, never argv
+vaultctl set MY_TOKEN value           # create or update
 vaultctl get NOUS_API_KEY             # print to stdout (trusted shells only)
-vaultctl delete MY_TOKEN              # remove (confirms on a TTY; --force to skip)
-vaultctl unlock                       # masked prompt; opens a 30-minute session
+vaultctl delete MY_TOKEN              # remove
+vaultctl unlock                       # masked TTY prompt; opens a 30-minute session
 vaultctl unlock --remember            # also cache locally at mode 0600
 vaultctl lock                         # lock and clear local session/password cache
 vaultctl audit 50                     # last 50 access decisions (never values)
-vaultctl change-password              # rotate the master password
-vaultctl unlock --remember          # optionally cache privately for agent exec
+vaultctl change-password <cur> <new>  # rotate the master password
 ```
 
 `unlock --remember` caches the master password in `~/.vault-password` with
@@ -62,9 +60,7 @@ This protects against accidental output, transcript, and log exposure—not a
 shell-capable process under the same Unix user, which can read the cache. Use a
 separate Unix account for a stronger OS-level boundary.
 
-Output is plain text on a TTY and plain/JSON when piped (the machine
-contract: `list` → one name per line, `status`/`set`/`delete` → JSON,
-`audit` → JSONL). `--json` forces machine-readable output on any command.
+`status` prints JSON. `list` prints one name per line. `audit` prints JSONL.
 Point the CLI at any instance with `VAULT_URL`.
 
 ## Consume secrets without exposing them
@@ -73,20 +69,24 @@ Point the CLI at any instance with `VAULT_URL`.
 context, transcripts, and any log that captures output. **`exec` is the safe
 path:** it resolves the value internally, delivers it to the child process,
 and masks every occurrence (plus any 6+ character fragment) in the child's
-stdout/stderr. The value never reaches the caller's output.
+stdout/stderr. The value never reaches the caller's output. Child stdout and
+stderr are streamed as they arrive, and the child's stdin is inherited, so
+stdio protocols (MCP) keep working.
 
 ```bash
 # pass the key to a command without ever printing it
 vaultctl exec NOUS_API_KEY -- my-tool --auth
 vaultctl exec NOUS_API_KEY --env AUTH_TOKEN -- my-tool --auth
 
-# keep the value out of the environment entirely (systemd-style)
-vaultctl exec DBURL --fd DBURL_FD -- migrate        # child reads fd 3
+# keep the value out of the environment entirely
 vaultctl exec DBURL --credfile DBURL_FILE -- python myapp.py  # 0400 file, path in env
 
 # inspect only what you need, value stays hidden
 vaultctl exec NOUS_API_KEY -- python3 -c 'import os; print(len(os.environ["NOUS_API_KEY"]))'
 ```
+
+`--fd` (inherited fd 3) is not supported. Use `--credfile` for the same
+"value never in the environment" guarantee.
 
 The child's exit code is propagated, so `exec` composes like a normal
 command. Prefer `exec` over `get` whenever a secret is consumed by a program
@@ -124,6 +124,10 @@ full reference.
 | `/api/change-password` | POST | rotate master pw |
 | `/api/audit` | GET | last N audit records (`?n=N`) |
 
+The on-disk format (`credentials.enc` v1) is unchanged from the previous
+Python store: hex salt, PBKDF2-HMAC-SHA256, AES-256-GCM nonce + ciphertext.
+A file written by either implementation opens in the other.
+
 ## Configuration
 
 All optional, via environment variables:
@@ -132,20 +136,18 @@ All optional, via environment variables:
 | --- | --- | --- |
 | `VAULT_HOST` | `127.0.0.1` | bind address |
 | `VAULT_PORT` | `8787` | port |
-| `VAULT_SESSION_TTL` | `1800` | session idle timeout (seconds) |
-| `VAULT_ITERATIONS` | `600000` | PBKDF2 rounds |
-| `VAULT_DATA_DIR` | *(app dir)* | where `credentials.enc` lives |
-| `VAULT_COOKIE_SECURE` | `0` | set `1` behind HTTPS |
+| `VAULT_DATA_DIR` | *(cwd)* | where `credentials.enc` lives |
+| `VAULT_URL` | `http://127.0.0.1:8787` | CLI target |
+| `VAULTCTL_HOME` | `$HOME` | session files (cookie, csrf, password cache) |
 
 ## Deployment (systemd)
 
 ```bash
-./vaultctl/deploy.sh                  # rsync source → ~/.local/share/vaultctl, build+install CLI
+./vaultctl/deploy.sh                  # sync source, build+install binary, install unit
 ```
 
-`deploy.sh` installs and restarts `vaultctl.service`; it also stops and removes
-the retired web and gateway units if present. Vault data and backup units are
-preserved. See
+`deploy.sh` installs and restarts `vaultctl.service`. Vault data and backup
+units are preserved. See
 [`vaultctl/docs/deployment.md`](vaultctl/docs/deployment.md).
 
 ## Encrypted offsite backups
@@ -175,25 +177,29 @@ Full guide: [`vaultctl/docs/backup.md`](vaultctl/docs/backup.md).
   re-encode a value it was given); anything running as your user — including
   an agent with a shell — can read `~/.vault-password` if it is cached. The OS
   user is the trust boundary. Details: [`vaultctl/docs/security.md`](vaultctl/docs/security.md).
+- **Toolchain:** Blood crypto (`std.crypto`) is pre-1.0 and unaudited. The
+  format is compatible with the previous Python implementation, which remains
+  the rollback path (`vaultctl-python.service` on this host).
 
 ## Repository layout
 
 ```
-vaultctl/                  # the store + CLI + docs
-├── app.py                 # Flask service + encrypted store
-├── mock_vault.py          # dev-only mock, identical API shape
-├── cli/                   # Go CLI (Cobra)
-│   ├── cmd/               # command tree (status, list, get, set, exec, audit, …)
-│   └── internal/          # client, deliver (fd/credfile), prompt, …
+vaultctl/
+├── blood/                 # Blood store + CLI (one binary)
+│   ├── server.blood       # HTTP routes + main
+│   ├── vault.blood        # format v1, PBKDF2, AES-GCM
+│   ├── state.blood        # sessions + anti-bruteforce
+│   ├── cli.blood          # HTTP client, session files
+│   ├── cmds.blood         # CLI commands, exec
+│   ├── build.sh           # blood build (+ --install)
+│   └── parity.sh          # side-by-side tests vs the old Python store
 ├── systemd/               # vaultctl.service + backup units
-├── docs/                  # vaultctl CLI, api, security, deployment, backup
-├── build-cli.sh           # build the Go binary (+ --install onto PATH)
-├── deploy.sh              # source → service root (+ build/install the CLI)
+├── docs/                  # CLI, api, security, deployment, backup
+├── deploy.sh              # source → service root (+ build/install)
 ├── install.sh             # installs the systemd unit
 ├── install-agent.sh       # installs the agent skill + managed AGENTS.md rules
 ├── install-backup.sh      # installs the offsite backup engine + weekly timer
 └── vaultctl-db-backup     # encrypted offsite snapshot engine
-tests/                     # Python unittest suite (store API + session security)
 skills/                    # agent skills (vaultctl, vaultctl-backup)
 ```
 
@@ -203,6 +209,9 @@ skills/                    # agent skills (vaultctl, vaultctl-backup)
 backdoor, no reset.
 
 **Why "vaultctl"?** `vault` (credentials) + `ctl` (control).
+
+**Why Blood?** One small static binary for store and CLI, faster PBKDF2 than
+the previous Python/OpenSSL path on this host, and no runtime dependency.
 
 ## License
 

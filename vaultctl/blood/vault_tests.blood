@@ -1,0 +1,142 @@
+namespace vaultblood
+
+// Store behaviour tests against a throwaway vault file. No live credentials
+// are read: the fixtures are created here and deleted with the temp dir.
+
+fn temp_vault_path(dir: str) -> str {
+    std.path.join(dir, "credentials.enc")
+}
+
+fn write_test_vault(path: str, password: str, value: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.crypto.AeadError, std.crypto.Pbkdf2Error, std.os.Errno } {
+    let salt_raw = std.sys.Random.bytes(16)?
+    let salt = salt_raw
+    let key = derive_key(password, salt, DEFAULT_ITERATIONS)?
+    let nonce = new_nonce()?
+    let vct = seal(key, nonce, std.bytes.of_str(VERIFIER_PLAINTEXT))?
+    let en = new_nonce()?
+    let ect = seal(key, en, std.bytes.of_str(value))?
+    let entries = Map.new<str, Entry>()
+    entries.insert("TEST_ENTRY".clone(), Entry { nonce: hex_encode(en), ct: hex_encode(ect), host: .None, tier_min: .None, needs_approval: .None })
+    save(path, VaultFile {
+        version: 1,
+        kdf: "pbkdf2-hmac-sha256".clone(),
+        iterations: DEFAULT_ITERATIONS,
+        salt: hex_encode(salt),
+        verifier: Sealed { nonce: hex_encode(nonce), ct: hex_encode(vct) },
+        entries,
+    })?
+}
+
+test "valid_name matches the Python/Go contract" {
+    assert valid_name("MEM_API_TOKEN")
+    assert valid_name("HERMES_CUSTOM.opencode-1")
+    assert !valid_name("")
+    assert !valid_name("bad name")
+    assert !valid_name("a/b")
+    assert !valid_name("a:b")
+}
+
+test "seal and open round-trip" {
+    let key = [0x42u8; 32]
+    let nonce = [0x11u8; 12]
+    let ct = seal(key, nonce, std.bytes.of_str("secret-value"))?
+    let pt = open(key, nonce, ct)?
+    assert std.crypto.ct_eq(pt, std.bytes.of_str("secret-value"))
+}
+
+test "wrong nonce does not open" {
+    let key = [0x42u8; 32]
+    let nonce = [0x11u8; 12]
+    let ct = seal(key, nonce, std.bytes.of_str("secret-value"))?
+    let bad = [0x12u8; 12]
+    let opened = try { open(key, bad, ct)? } catch { _ => return }
+    assert opened.len() == 0
+}
+
+test "hex round-trip" {
+    let raw = [0x00u8, 0x0fu8, 0xa5u8, 0xffu8]
+    let hex = hex_encode(raw)
+    assert hex == "000fa5ff"
+    let back = hex_decode(hex)?
+    for i in 0..4 {
+        assert back[i] == raw[i]
+    }
+}
+
+test "vault file round-trips through save and load" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let path = "vault-test.enc"
+        write_test_vault(path, "test-password-42", "correct horse")?
+        let v = load(path)?
+        assert v.version == 1
+        assert v.kdf == "pbkdf2-hmac-sha256"
+        assert v.iterations == 600000
+        assert v.entries.len() == 1
+        let key = try_unlock(v, "test-password-42") ?? Vec.new<u8>()
+        assert key.len() == 32
+        let e = v.entries.get("TEST_ENTRY") ?? Entry { nonce: "", ct: "", host: .None, tier_min: .None, needs_approval: .None }
+        let pt = open_entry(key, e) ?? Vec.new<u8>()
+        assert std.crypto.ct_eq(pt, std.bytes.of_str("correct horse"))
+    }
+}
+
+test "try_unlock rejects a wrong password" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let path = "vault-test-vault2.enc"
+        write_test_vault(path, "test-password-42", "correct horse")?
+        let v = load(path)?
+        assert try_unlock(v, "wrong-password") is .None
+    }
+}
+
+test "anti-bruteforce floors repeated failures" {
+    let st = State.new()
+    // below the threshold: no delay
+    assert State.retry_after(mut st, "10.0.0.1", 1000) == 0
+    State.record_failure(mut st, "10.0.0.1", 1000)
+    State.record_failure(mut st, "10.0.0.1", 1000)
+    State.record_failure(mut st, "10.0.0.1", 1000)
+    State.record_failure(mut st, "10.0.0.1", 1000)
+    State.record_failure(mut st, "10.0.0.1", 1000)
+    // the sixth attempt inside the window is refused
+    assert State.retry_after(mut st, "10.0.0.1", 1000) > 0
+}
+
+test "a different peer is not blocked by another peer's failures" {
+    let st = State.new()
+    for _i in 0..6 {
+        State.record_failure(mut st, "10.0.0.1", 1000)
+    }
+    assert State.retry_after(mut st, "10.0.0.2", 1000) == 0
+}
+
+test "successful unlock clears the failure counter" {
+    let st = State.new()
+    State.record_failure(mut st, "10.0.0.1", 1000)
+    State.record_failure(mut st, "10.0.0.1", 1000)
+    State.record_success(mut st, "10.0.0.1")
+    assert State.retry_after(mut st, "10.0.0.1", 1000) == 0
+}
+
+test "sessions expire and are reaped" {
+    let st = State.new()
+    State.session_put(mut st, "tok".clone(), Session { key: [1u8, 2u8], csrf: "c".clone(), expires_ms: 5000 })
+    // a live session is returned and its expiry slides forward
+    let live = State.session_get(mut st, "tok".clone(), 1000, 30000) ?? Session { key: Vec.new<u8>(), csrf: "", expires_ms: 0 }
+    assert live.expires_ms == 31000
+    // a session past its expiry is dropped
+    let st2 = State.new()
+    State.session_put(mut st2, "old".clone(), Session { key: [1u8], csrf: "c".clone(), expires_ms: 500 })
+    assert State.session_get(mut st2, "old".clone(), 9000, 30000) is .None
+}
+
+test "rekey keeps only the current session" {
+    let st = State.new()
+    State.session_put(mut st, "a".clone(), Session { key: [1u8], csrf: "c".clone(), expires_ms: 90000 })
+    State.session_put(mut st, "b".clone(), Session { key: [1u8], csrf: "c".clone(), expires_ms: 90000 })
+    State.sessions_rekey(mut st, "a".clone(), [9u8, 9u8], 1000, 30000)
+    assert State.session_get(mut st, "b".clone(), 1000, 30000) is .None
+    let kept = State.session_get(mut st, "a".clone(), 1000, 30000) ?? Session { key: Vec.new<u8>(), csrf: "", expires_ms: 0 }
+    assert kept.key.len() == 2
+    assert kept.key[0] == 9
+}

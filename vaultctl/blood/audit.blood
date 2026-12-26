@@ -1,0 +1,39 @@
+namespace vaultblood
+
+@derive(std.Json)
+pub struct AuditRecord {
+    pub ts: str,
+    pub action: str,
+    pub name: str,
+    pub decision: str,
+    pub reason: str,
+    pub remote: str,
+}
+
+pub fn audit_append(path: str, rec: AuditRecord) needs { std.sys.Fs } {
+    let line = std.json.encode<AuditRecord>(rec)
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Append)? } catch { _ => return }
+    defer std.sys.Fs.close(move fd) catch { _ => () }
+    try { std.sys.Fs.write_all(fd, std.bytes.of_str("${line}\n"))? } catch { _ => () }
+}
+
+pub const AUDIT_MAX_READ: u64 = 1000
+
+pub fn audit_tail(path: str, n: u64) -> (Vec<AuditRecord>, u64) needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return (Vec.new<AuditRecord>(), 0) }
+    let lines = text.lines()
+    let total = lines.len()
+    let want = std.num.min(n, total)
+    let start = total - want
+    let out = Vec.new<AuditRecord>()
+    for i in start..total {
+        let ln = lines[i].trim()
+        if ln.is_empty() {
+            continue
+        }
+        match try { std.json.decode<AuditRecord>(ln)? } catch { _ => continue } {
+            r => out.push(r)
+        }
+    }
+    (out, total)
+}

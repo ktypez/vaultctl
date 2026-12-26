@@ -1,5 +1,9 @@
 # HTTP API reference
 
+The store is the Blood service in `vaultctl/blood/` (started as
+`vaultctl server`). The wire contract is unchanged from the previous Python
+implementation, so existing clients keep working.
+
 Base URL `http://127.0.0.1:8787` (configurable via `VAULT_HOST`/`VAULT_PORT`).
 Mutations require `X-CSRF-Token` (returned by `/api/unlock`). Sessions are
 cookie-based (`sid`).
@@ -22,10 +26,9 @@ cookie-based (`sid`).
 
 ### Entry metadata
 
-`host`, `tier_min` (`trusted`/`agent`/`service`/`none`, default `agent`) and
-`needs_approval` are optional fields on `POST /api/entries`. They are kept
-across updates unless explicitly overwritten. They are metadata only and
-never contain secret values.
+`host`, `tier_min` and `needs_approval` are optional fields on
+`POST /api/entries`. They are kept across updates unless explicitly
+overwritten. They are metadata only and never contain secret values.
 
 `PATCH /api/entries/<name>` edits only that metadata without re-sending the
 secret: a non-empty `host`/`tier_min` sets it, an empty string clears it, and an
@@ -56,7 +59,7 @@ metadata.
 }
 ```
 
-`action` ∈ {setup, unlock, lock, list, get, set, meta, delete}.
+`action` ∈ {setup, unlock, lock, list, get, set, meta, delete, change_password}.
 `decision` ∈ {allow, deny}. `reason` ∈ {ok, locked, not_found,
 decrypt_failed, bad_password, auth, created, out_of_scope, bad_request, …}.
 Secret values are **never** included.

@@ -1,0 +1,19 @@
+[Unit]
+Description=vaultctl store (Blood port) - LIVE replacement for vaultctl.service
+After=network.target
+
+[Service]
+Type=simple
+User=admin
+Environment=VAULT_DATA_DIR=/home/admin/.local/share/vaultctl/data
+Environment=VAULT_HOST=127.0.0.1
+Environment=VAULT_PORT=8787
+ExecStart=/home/admin/.local/bin/vaultblood
+Restart=on-failure
+RestartSec=2
+
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

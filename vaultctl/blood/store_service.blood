@@ -1,0 +1,40 @@
+namespace vaultblood
+
+// The store as a Blood service so every request shares one state.
+// `Shared<Mutex<State>>` is the MemFs pattern: the layer owns it for the
+// lifetime of the process.
+
+pub service VaultStore {
+    fn retry_after(ip: str, now_ms: u64) -> u64;
+    fn record_failure(ip: str, now_ms: u64);
+    fn record_success(ip: str);
+    fn session_get(token: str, now_ms: u64, ttl_ms: u64) -> Option<Session>;
+    fn session_put(token: str, move s: Session);
+    fn session_drop(token: str);
+    fn sessions_rekey(keep: str, key: Vec<u8>, now_ms: u64, ttl_ms: u64);
+}
+
+pub layer VaultStore.Live: VaultStore {
+    let st: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex<State>(State.new())
+    fn retry_after(ip: str, now_ms: u64) -> u64 {
+        std.sync.Shared.with_mutex<State, u64>(st, |mut s: State| { State.retry_after(mut s, ip, now_ms) })
+    }
+    fn record_failure(ip: str, now_ms: u64) {
+        std.sync.Shared.with_mutex<State, ()>(st, |mut s: State| { State.record_failure(mut s, ip, now_ms) })
+    }
+    fn record_success(ip: str) {
+        std.sync.Shared.with_mutex<State, ()>(st, |mut s: State| { State.record_success(mut s, ip) })
+    }
+    fn session_get(token: str, now_ms: u64, ttl_ms: u64) -> Option<Session> {
+        std.sync.Shared.with_mutex<State, Option<Session>>(st, |mut s: State| { State.session_get(mut s, token, now_ms, ttl_ms) })
+    }
+    fn session_put(token: str, move s: Session) {
+        std.sync.Shared.with_mutex<State, ()>(st, |mut t: State| { State.session_put(mut t, token, move s) })
+    }
+    fn session_drop(token: str) {
+        std.sync.Shared.with_mutex<State, ()>(st, |mut t: State| { State.session_drop(mut t, token) })
+    }
+    fn sessions_rekey(keep: str, key: Vec<u8>, now_ms: u64, ttl_ms: u64) {
+        std.sync.Shared.with_mutex<State, ()>(st, |mut t: State| { State.sessions_rekey(mut t, keep, key.clone(), now_ms, ttl_ms) })
+    }
+}

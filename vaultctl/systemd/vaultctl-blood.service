@@ -1,0 +1,19 @@
+[Unit]
+Description=vaultctl store (Blood port) - VALIDATION on a copy of the vault
+After=network.target
+
+[Service]
+Type=simple
+User=admin
+Environment=VAULT_DATA_DIR=/home/admin/.local/share/vaultblood/data
+Environment=VAULT_HOST=127.0.0.1
+Environment=VAULT_PORT=18788
+ExecStart=/home/admin/.local/bin/vaultblood
+Restart=on-failure
+RestartSec=2
+
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

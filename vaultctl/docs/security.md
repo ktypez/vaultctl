@@ -14,13 +14,21 @@
 - **Brute force.** Failed unlocks trigger an exponential retry cooldown without blocking request threads.
 - **Accidental leakage.** `vaultctl exec` injects a secret into a child
   process's environment and masks the value (and any 6+ character fragment) in
-  its stdout/stderr. The masking is unconditional, so a redirected
-  `vaultctl exec ... > log.txt` cannot leak the value; it never reaches an
-  agent's context, a transcript, or a log. `vaultctl get` still prints
-  plaintext and is intended for trusted shells only.
+  its stdout/stderr as the output streams by. The masking is unconditional, so
+  a redirected `vaultctl exec ... > log.txt` cannot leak the value; it never
+  reaches an agent's context, a transcript, or a log. `vaultctl get` still
+  prints plaintext and is intended for trusted shells only.
 - **Auditability.** Every unlock, list, get, set, and delete is appended to
   `data/audit.jsonl` (mode `0600`) with the decision and reason — never the
   value — so access attempts are reviewable after the fact.
+
+## Implementation note
+
+The store and CLI are written in [Blood](https://github.com/anomalyco/blood),
+whose `std.crypto` is pre-1.0 and unaudited. The on-disk format is byte-compatible
+with the previous Python implementation (PBKDF2-HMAC-SHA256 + AES-256-GCM, hex
+salt/nonce/ciphertext), so the previous store remains a working fallback for
+this deployment.
 
 ## What vaultctl does *not* protect against
 
@@ -48,6 +56,5 @@
    `~/.vault-password` at mode `0600`.
 4. Back up `credentials.enc` (it is fully encrypted and safe to copy). Lose
    both the file and the master password and there is no recovery path.
-5. Rotate the master password with `vaultctl change-password` using its masked
-   terminal prompts.
+5. Rotate the master password with `vaultctl change-password <current> <new>`.
 6. Review `vaultctl audit` periodically and prune `audit.jsonl` if it grows.

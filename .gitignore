@@ -12,5 +12,8 @@ sessions.json
 
 # Agent skills are source documentation; do not ignore skills/SKILL.md
 
-# Go CLI build artifacts
-vaultctl/cli/vaultctl
+# Blood build artifacts
+vaultctl/blood/.blood/
+vaultctl/blood/vaultctl
+vaultctl/blood/vaultctl-blood
+vaultctl/blood/vaultctl-dev
