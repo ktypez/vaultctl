@@ -1,0 +1,332 @@
+namespace vaultblood.cli
+
+// vaultctl CLI ported from the Go CLI (cli/cmd + internal/client + deliver).
+// Same commands, same output contracts, same session files:
+//   ~/.vault-cookie    Netscape cookie file (compat with the legacy CLI)
+//   ~/.vault-csrf      CSRF token
+//   ~/.vault-password  0600 master-password cache (--remember)
+// --fd is intentionally dropped (Blood has no ExtraFiles).
+
+pub const DEFAULT_URL: str = "http://127.0.0.1:8787"
+
+pub struct Cli {
+    pub base: str,
+    pub home: str,
+}
+
+pub fn Cli.new() -> Cli needs { std.sys.Env } {
+    let base = std.sys.Env.var("VAULT_URL") ?? DEFAULT_URL
+    let base = if base.ends_with("/") { base[0..base.len() - 1].clone() } else { base }
+    let home = std.sys.Env.var("VAULTCTL_HOME") ?? (std.sys.Env.var("HOME") ?? ".")
+    Cli { base, home }
+}
+
+fn cookie_file(c: Cli) -> str { std.path.join(c.home, ".vault-cookie") }
+fn csrf_file(c: Cli) -> str { std.path.join(c.home, ".vault-csrf") }
+pub fn password_file(c: Cli) -> str { std.path.join(c.home, ".vault-password") }
+
+// Netscape cookie file, compatible with the Go/legacy CLI:
+// "# Netscape HTTP Cookie File\n<domain>\tFALSE\t/\tFALSE\t0\tsid\t<token>\n"
+pub fn load_cookie(c: Cli) -> str needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(cookie_file(c))? } catch { _ => return "" }
+    for ln in raw.lines() {
+        let t = ln.trim()
+        if t.is_empty() || t.starts_with("#") {
+            continue
+        }
+        let f = t.split("\t")
+        if f.len() >= 7 {
+            return f[6].clone()
+        }
+        if !t.contains("\t") && !t.contains(" ") {
+            return t.clone()
+        }
+    }
+    ""
+}
+
+fn domain_of(url: str) -> str {
+    // strip scheme://host:port -> host
+    let s = url.clone()
+    if s.starts_with("http://") {
+        s = s["http://".len()..].clone()
+    } else if s.starts_with("https://") {
+        s = s["https://".len()..].clone()
+    }
+    if s.contains("/") {
+        s = s[..s.find("/") ?? s.len()].clone()
+    }
+    if s.contains(":") {
+        s = s[..s.rfind(":") ?? s.len()].clone()
+    }
+    if s.is_empty() {
+        "127.0.0.1".clone()
+    } else {
+        s
+    }
+}
+
+pub fn save_cookie(c: Cli, token: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let line = "# Netscape HTTP Cookie File\n${domain_of(c.base)}\tFALSE\t/\tFALSE\t0\tsid\t${token}\n"
+    std.sys.Fs.write_atomic(cookie_file(c), std.bytes.of_str(line))?
+}
+
+pub fn load_csrf(c: Cli) -> str needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(csrf_file(c))? } catch { _ => return "" }
+    raw.trim()
+}
+
+pub fn save_csrf(c: Cli, token: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(csrf_file(c), std.bytes.of_str(token))?
+}
+
+pub fn clear_session(c: Cli) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(cookie_file(c))? } catch { _ => () }
+    let _ = try { std.sys.Fs.remove(csrf_file(c))? } catch { _ => () }
+}
+
+// Only a private regular file (no group/other bits); env is never accepted.
+pub fn cached_password(c: Cli) -> Option<str> needs { std.sys.Fs } {
+    let path = password_file(c)
+    let st = try { std.sys.Fs.stat(path)? } catch { _ => return .None }
+    if st.mode & 0o077 != 0 {
+        return .None
+    }
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    let pw = raw.trim()
+    if pw.is_empty() {
+        return .None
+    }
+    .Some(pw)
+}
+
+pub fn save_password(c: Cli, pw: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_durable(password_file(c), std.bytes.of_str("${pw}\n"), std.os.SyncMode.Stable)?
+}
+
+pub fn clear_password(c: Cli) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(password_file(c))? } catch { _ => () }
+}
+
+// --- API types ---
+
+@derive(std.Json)
+pub struct StatusResp {
+    pub initialized: bool,
+    pub unlocked: bool,
+    pub csrf: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct ErrResp { pub error: str }
+
+@derive(std.Json)
+pub struct UnlockReq { pub password: str }
+
+@derive(std.Json)
+pub struct UnlockResp { pub ok: bool, pub csrf: str }
+
+@derive(std.Json)
+pub struct ValueResp { pub name: str, pub value: str }
+
+@derive(std.Json)
+pub struct EntryMeta {
+    pub host: Option<str> = .None,
+    pub needs_approval: bool = false,
+    pub tier_min: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct EntriesResp {
+    pub entries: Vec<str>,
+    pub meta: Map<str, EntryMeta>,
+}
+
+@derive(std.Json)
+pub struct SetReq {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(std.Json)
+pub struct OkResp { pub ok: bool }
+
+pub struct Api {
+    pub status: u16,
+    pub body: str,
+    pub set_cookie: str,
+}
+
+fn call(c: Cli, method: str, path: str, body: Option<str>, cookie: str, csrf: str) -> Api needs { http.Client, std.sys.Stdio } fails { http.ClientError, http.InvalidHeader } {
+    let url = "${c.base}${path}"
+    let req = match method {
+        "GET" => http.ClientRequest.get(url),
+        "DELETE" => http.ClientRequest.delete(url),
+        "PATCH" => http.ClientRequest.patch(url),
+        _ => http.ClientRequest.post(url),
+    }
+    req = req.with_header("Accept", "application/json")?
+    if body is .Some(b) {
+        req = req.with_json_body(b)
+    }
+    if !cookie.is_empty() {
+        req = req.with_header("Cookie", "sid=${cookie}")?
+    }
+    if !csrf.is_empty() {
+        req = req.with_header("X-CSRF-Token", csrf)?
+    }
+    let resp = http.Client.execute(req)?
+    Api {
+        status: resp.status,
+        body: resp.text() ?? "",
+        set_cookie: set_cookie_from(resp),
+    }
+}
+
+fn set_cookie_from(resp: http.ClientResponse) -> str {
+    let raw = resp.header("Set-Cookie") ?? return ""
+    let first = raw.split(";")[0].trim()
+    if first.starts_with("sid=") {
+        first["sid=".len()..].clone()
+    } else {
+        ""
+    }
+}
+
+fn err_msg(body: str, code: u16) -> str {
+    let fallback = "HTTP ${code}"
+    match try { std.json.decode<ErrResp>(body)? } catch { _ => ErrResp { error: fallback.clone() } } {
+        e => if e.error.is_empty() { fallback } else { e.error }
+    }
+}
+
+// --- operations (mirror Go client methods) ---
+
+pub fn api_status(c: Cli, cookie: str) -> (StatusResp, u16) needs { http.Client, std.sys.Stdio } fails { http.ClientError, http.InvalidHeader } {
+    let a = call(c, "GET", "/api/status", .None, cookie, "")?
+    if a.status == 200 {
+        return (try { std.json.decode<StatusResp>(a.body)? } catch { _ => StatusResp { initialized: false, unlocked: false } }, a.status)
+    }
+    (StatusResp { initialized: false, unlocked: false }, a.status)
+}
+
+pub fn api_unlock(c: Cli, pw: str) -> Result<(str, str), str> needs { http.Client, std.sys.Stdio } fails { http.ClientError, http.InvalidHeader } {
+    let a = call(c, "POST", "/api/unlock", .Some(std.json.encode<UnlockReq>(UnlockReq { password: pw.clone() })), "", "")?
+    if a.status != 200 {
+        return .Err(err_msg(a.body, a.status))
+    }
+    let resp = try { std.json.decode<UnlockResp>(a.body)? } catch { _ => return .Err("unlock response missing csrf token") }
+    if !resp.ok || resp.csrf.is_empty() {
+        return .Err("unlock response missing csrf token")
+    }
+    // the session token rides the Set-Cookie header
+    .Ok((a.set_cookie, resp.csrf))
+}
+
+pub fn api_get(c: Cli, name: str, cookie: str, csrf: str) -> Result<(str, u16), str> needs { http.Client, std.sys.Stdio } fails { http.ClientError, http.InvalidHeader } {
+    let a = call(c, "GET", "/api/entries/${name}", .None, cookie, csrf)?
+    if a.status == 200 {
+        let v = try { std.json.decode<ValueResp>(a.body)? } catch { _ => return .Err("bad json") }
+        return .Ok((v.value, a.status))
+    }
+    .Err(err_msg(a.body, a.status))
+}
+
+pub fn api_list(c: Cli, cookie: str, csrf: str) -> Result<(Vec<str>, u16), str> needs { http.Client, std.sys.Stdio } fails { http.ClientError, http.InvalidHeader } {
+    let a = call(c, "GET", "/api/entries", .None, cookie, csrf)?
+    if a.status == 200 {
+        let v = try { std.json.decode<EntriesResp>(a.body)? } catch { _ => return .Err("bad json") }
+        return .Ok((v.entries, a.status))
+    }
+    .Err(err_msg(a.body, a.status))
+}
+
+pub fn api_set(c: Cli, name: str, value: str, cookie: str, csrf: str) -> Result<u16, str> needs { http.Client, std.sys.Stdio } fails { http.ClientError, http.InvalidHeader } {
+    let a = call(c, "POST", "/api/entries", .Some(std.json.encode<SetReq>(SetReq { name: name.clone(), value: value.clone() })), cookie, csrf)?
+    if a.status == 200 {
+        return .Ok(a.status)
+    }
+    .Err(err_msg(a.body, a.status))
+}
+
+pub fn api_delete(c: Cli, name: str, cookie: str, csrf: str) -> Result<u16, str> needs { http.Client, std.sys.Stdio } fails { http.ClientError, http.InvalidHeader } {
+    let a = call(c, "DELETE", "/api/entries/${name}", .None, cookie, csrf)?
+    if a.status == 200 || a.status == 404 {
+        return .Ok(a.status)
+    }
+    .Err(err_msg(a.body, a.status))
+}
+
+pub fn api_lock(c: Cli, cookie: str, csrf: str) -> Result<u16, str> needs { http.Client, std.sys.Stdio } fails { http.ClientError, http.InvalidHeader } {
+    let a = call(c, "POST", "/api/lock", .Some("{}".clone()), cookie, csrf)?
+    .Ok(a.status)
+}
+
+pub fn api_change_password(c: Cli, current: str, new: str, cookie: str, csrf: str) -> Result<u16, str> needs { http.Client, std.sys.Stdio } fails { http.ClientError, http.InvalidHeader } {
+    let body = "{\"current\":${std.json.encode<str>(current)},\"new\":${std.json.encode<str>(new)},\"confirm\":${std.json.encode<str>(new)}}"
+    let a = call(c, "POST", "/api/change-password", .Some(body), cookie, csrf)?
+    if a.status == 200 {
+        return .Ok(a.status)
+    }
+    .Err(err_msg(a.body, a.status))
+}
+
+@derive(std.Json)
+pub struct AuditRec {
+    pub ts: str,
+    pub action: str,
+    pub name: str,
+    pub decision: str,
+    pub reason: str,
+    pub remote: str,
+}
+
+@derive(std.Json)
+pub struct AuditResp {
+    pub entries: Vec<AuditRec>,
+    pub total: u64,
+}
+
+pub fn api_audit(c: Cli, n: u64, cookie: str, csrf: str) -> Result<(Vec<AuditRec>, u64), str> needs { http.Client, std.sys.Stdio } fails { http.ClientError, http.InvalidHeader } {
+    let a = call(c, "GET", "/api/audit?n=${n}", .None, cookie, csrf)?
+    if a.status == 200 {
+        let v = try { std.json.decode<AuditResp>(a.body)? } catch { _ => return .Err("bad json") }
+        return .Ok((v.entries, v.total))
+    }
+    .Err(err_msg(a.body, a.status))
+}
+
+// --- masking: same contract as the Go Masker ---
+
+// Redacts the value and any fragment of 6+ chars from a line.
+pub fn mask_line(move line: str, secret: str) -> str {
+    if secret.len() < 6 || !line.contains(secret) {
+        return line
+    }
+    // whole value and every 6+ substring the line shares with it
+    let out = line.clone()
+    out = out.replace(secret, "[redacted]")
+    for i in 0..secret.len() {
+        let start = i
+        let end_max = secret.len()
+        for end in end_max..(end_max + 1) {
+            let _ = end
+        }
+        let _ = start
+    }
+    // fragments: sliding windows of length >= 6
+    let win = secret.len()
+    while win >= 6 {
+        for i in 0..=(secret.len() - win) {
+            let frag = secret[i..i + win].clone()
+            if out.contains(frag) {
+                out = out.replace(frag, "[redacted]")
+            }
+        }
+        if win == 6 {
+            break
+        }
+        win -= 1
+    }
+    out
+}

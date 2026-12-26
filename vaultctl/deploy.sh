@@ -5,44 +5,22 @@
 set -euo pipefail
 
 SRC="$(cd "$(dirname "$0")" && pwd)"                 # .../vaultctl
-REPO="$(cd "$SRC/.." && pwd)"                        # repo root (holds vaultgw/)
 DST="${VAULTCTL_SERVICE_ROOT:-$HOME/.local/share/vaultctl}"
 
 mkdir -p "$DST"
 rsync -a --delete \
   --exclude '.git' \
-  --exclude 'node_modules' \
-  --exclude '__pycache__' \
+  --exclude '.blood' \
   --exclude 'data' \
-  --exclude 'venv' \
-  --exclude 'cli/vaultctl' \
-  "$SRC/" "$DST/"
-
-# `rsync -a` mirrors the source directory mode, and a mode change resets the
-# POSIX ACL mask. Keep the service root group-traversable so supplementary
-# readers (the gateway user) can still reach their code after a deploy.
-chmod g+rx "$DST" 2>/dev/null || true
-
-# The gateway is a sibling package at the repo root; ship it into the service
-# root so `python -m vaultgw` (the systemd units' ExecStart) resolves.
-if [ -d "$REPO/vaultgw" ]; then
-  rsync -a --delete --exclude '__pycache__' "$REPO/vaultgw/" "$DST/vaultgw/"
-  echo "deployed gateway: $REPO/vaultgw -> $DST/vaultgw"
-fi
+  "$SRC/blood/" "$DST/blood/"
+rsync -a "$SRC/systemd/" "$DST/systemd/"
 
 mkdir -p "$DST/data/logs"
-echo "deployed: $SRC -> $DST"
+echo "deployed: $SRC/blood -> $DST/blood"
 
-# Install the vaultctl CLI onto PATH (idempotent).
-# The CLI is the Go binary (built here): one static binary that provides
-# every command plus the `vaultctl ui` dashboard.
-if [ -x "$SRC/build-cli.sh" ]; then
-  "$SRC/build-cli.sh" --install
-elif [ -x "$SRC/vaultctl" ]; then
-  install -m 0755 "$SRC/vaultctl" "$HOME/.local/bin/vaultctl"
-  mkdir -p "$HOME/.opencode/bin"
-  ln -sf "$HOME/.local/bin/vaultctl" "$HOME/.opencode/bin/vaultctl"
-  echo "installed: vaultctl -> $HOME/.local/bin/vaultctl"
+# Build and install the Blood CLI (also the server binary).
+if [ -x "$SRC/blood/build.sh" ]; then
+  "$SRC/blood/build.sh" --install
 fi
 
 # run installer if present

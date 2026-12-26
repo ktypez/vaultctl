@@ -2,50 +2,37 @@ name: CI
 
 on:
   push:
-    branches: [master, "hardening/**"]
+    branches: [master]
   pull_request:
 
 permissions:
   contents: read
 
 jobs:
-  backend:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: python -m pip install --upgrade pip Flask cryptography mitmproxy
-      - run: python -m compileall -q vaultctl vaultgw
-      - run: python -m unittest discover -s tests -v
-
-  web:
+  blood:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: vaultctl/web
+        working-directory: vaultctl/blood
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: vaultctl/web/package-lock.json
-      - run: npm ci
-      - run: npm run build
-
-  go:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: vaultctl/cli
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: vaultctl/cli/go.mod
-          cache-dependency-path: vaultctl/cli/go.sum
-      - run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
-      - run: go vet ./...
-      - run: go test ./...
+      - name: Install clang
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+      - name: Install Blood toolchain
+        run: |
+          set -eu
+          ver=0.0.22
+          archive="blood-$ver-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v$ver"
+          curl -fsSL "$base/$archive" -o "/tmp/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o /tmp/SHA256SUMS.txt
+          (cd /tmp && grep "  $archive\$" SHA256SUMS.txt | sha256sum -c -)
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "/tmp/$archive" -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+      - name: Fetch dependencies
+        run: blood pkg fetch
+      - name: blood check
+        run: blood --version && blood check
+      - name: blood test
+        run: blood test

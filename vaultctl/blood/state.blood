@@ -1,0 +1,164 @@
+namespace vaultblood
+
+@derive(Copy)
+pub struct FailBucket {
+    pub count: u64,
+    pub reset_at_ms: u64,
+    pub blocked_until_ms: u64,
+    pub last_attempt_ms: u64,
+}
+
+pub fn FailBucket.fresh() -> FailBucket {
+    FailBucket { count: 0, reset_at_ms: 0, blocked_until_ms: 0, last_attempt_ms: 0 }
+}
+
+pub struct Session {
+    pub key: Vec<u8>,
+    pub csrf: str,
+    pub expires_ms: u64,
+}
+
+pub struct State {
+    pub sessions: Map<str, Session>,
+    pub fail: FailBucket,
+    pub fail_by_ip: Map<str, FailBucket>,
+}
+
+pub fn State.new() -> State {
+    State {
+        sessions: Map.new<str, Session>(),
+        fail: FailBucket.fresh(),
+        fail_by_ip: Map.new<str, FailBucket>(),
+    }
+}
+
+pub const MAX_FAIL_BEFORE_DELAY: u64 = 5
+pub const MIN_ATTEMPT_GAP_MS: u64 = 60_000
+pub const FAIL_RESET_AFTER_MS: u64 = 120_000
+pub const FAIL_IP_MAX: u64 = 10_000
+
+fn get_bucket(mut st: State, ip: str) -> FailBucket {
+    if ip.is_empty() {
+        return st.fail
+    }
+    match st.fail_by_ip.lookup(ip) {
+        .Some(b) => b,
+        .None => FailBucket.fresh(),
+    }
+}
+
+fn put_bucket(mut st: State, ip: str, b: FailBucket) {
+    if ip.is_empty() {
+        st.fail = b
+        return
+    }
+    if !st.fail_by_ip.contains(ip) && st.fail_by_ip.len() >= FAIL_IP_MAX {
+        evict_oldest(mut st)
+    }
+    st.fail_by_ip.insert(ip.clone(), b)
+}
+
+fn evict_oldest(mut st: State) {
+    let oldest = ""
+    let oldest_reset = std.u64.MAX
+    st.fail_by_ip.for_each { k, b =>
+        if b.reset_at_ms < oldest_reset {
+            oldest_reset = b.reset_at_ms
+            oldest = k.clone()
+        }
+    }
+    if !oldest.is_empty() {
+        let _ = st.fail_by_ip.remove(oldest)
+    }
+}
+
+pub fn State.retry_after(mut st: State, ip: str, now_ms: u64) -> u64 {
+    let b = get_bucket(mut st, ip)
+    if now_ms >= b.reset_at_ms && now_ms >= b.blocked_until_ms {
+        b.count = 0
+        b.blocked_until_ms = 0
+    }
+    let gap = 0u64
+    if b.count >= MAX_FAIL_BEFORE_DELAY && b.last_attempt_ms > 0 {
+        gap = if now_ms >= b.last_attempt_ms { MIN_ATTEMPT_GAP_MS - (now_ms - b.last_attempt_ms) } else { MIN_ATTEMPT_GAP_MS }
+    }
+    let blocked = if now_ms >= b.blocked_until_ms { 0 } else { b.blocked_until_ms - now_ms }
+    let retry = std.num.max(gap, blocked)
+    if retry > 0 {
+        put_bucket(mut st, ip, b)
+        return (retry + 999) / 1000
+    }
+    b.last_attempt_ms = now_ms
+    put_bucket(mut st, ip, b)
+    0
+}
+
+pub fn State.record_failure(mut st: State, ip: str, now_ms: u64) {
+    let b = get_bucket(mut st, ip)
+    if now_ms >= b.reset_at_ms && now_ms >= b.blocked_until_ms {
+        b.count = 0
+    }
+    b.count += 1
+    b.reset_at_ms = now_ms + FAIL_RESET_AFTER_MS
+    b.last_attempt_ms = now_ms
+    if b.count >= MAX_FAIL_BEFORE_DELAY {
+        let extra = b.count - MAX_FAIL_BEFORE_DELAY
+        let delay = 5_000u64
+        for _i in 0..extra {
+            delay = delay * 2
+            if delay >= 60_000 {
+                delay = 60_000
+            }
+        }
+        if delay > 60_000 {
+            delay = 60_000
+        }
+        b.blocked_until_ms = std.num.max(b.blocked_until_ms, now_ms + delay)
+    }
+    put_bucket(mut st, ip, b)
+}
+
+pub fn State.record_success(mut st: State, ip: str) {
+    put_bucket(mut st, ip, FailBucket.fresh())
+}
+
+pub fn State.session_get(mut st: State, token: str, now_ms: u64, ttl_ms: u64) -> Option<Session> {
+    let s = st.sessions.get_cloned(token) ?? return .None
+    if s.expires_ms < now_ms {
+        let _ = st.sessions.remove(token)
+        return .None
+    }
+    let live = s
+    live.expires_ms = now_ms + ttl_ms
+    st.sessions.insert(token.clone(), live.clone())
+    .Some(live)
+}
+
+pub fn State.session_put(mut st: State, token: str, move s: Session) {
+    st.sessions.insert(token.clone(), move s)
+}
+
+pub fn State.session_drop(mut st: State, token: str) {
+    let _ = st.sessions.remove(token)
+}
+
+pub fn State.sessions_rekey(mut st: State, keep: str, key: Vec<u8>, now_ms: u64, ttl_ms: u64) {
+    let tokens = Vec.new<str>()
+    for k in st.sessions.keys_view() {
+        tokens.push(k.clone())
+    }
+    for t in tokens {
+        if t == keep {
+            match st.sessions.get_cloned(t) {
+                .Some(s) => {
+                    s.key = key.clone()
+                    s.expires_ms = now_ms + ttl_ms
+                    st.sessions.insert(t.clone(), s)
+                }
+                .None => ()
+            }
+        } else {
+            let _ = st.sessions.remove(t)
+        }
+    }
+}

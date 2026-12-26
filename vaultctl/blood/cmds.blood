@@ -1,0 +1,354 @@
+namespace vaultblood.cli
+
+// Command dispatch. `vaultctl` with no args / `server` starts the store;
+// every other first argument is a CLI command.
+
+pub fn usage() -> u8 needs { std.sys.Stdio } {
+    let msg = "usage: vaultctl <command> [args]
+commands:
+  server              start the store (default if no args)
+  status              show initialized / unlocked state
+  unlock [--remember] unlock; optionally cache the password (0600 file)
+  lock                wipe the local session and password cache
+  list                list entry names
+  get <name>          print a secret to stdout
+  set <name> <value>  create or update an entry
+  delete <name>       remove an entry
+  audit [n]           last n audit records (never values)
+  exec <name> [--env VAR | --credfile VAR] -- <command> [args...]
+  change-password <current> <new>"
+    std.sys.Stdio.eprintln(msg)
+    2
+}
+
+pub fn dispatch(args: Vec<str>) -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Tty } {
+    if args.len() == 0 {
+        return 255  // signal the caller to start the server
+    }
+    let cmd = args[0]
+    match cmd {
+        "server" => 255,
+        "status" => cmd_status(),
+        "unlock" => cmd_unlock(args),
+        "lock" => cmd_lock(),
+        "list" => cmd_list(),
+        "get" => cmd_get(args),
+        "set" => cmd_set(args),
+        "delete" => cmd_delete(args),
+        "audit" => cmd_audit(args),
+        "exec" => cmd_exec(args),
+        "change-password" => cmd_change_password(args),
+        "help" | "--help" | "-h" => usage(),
+        _ => {
+            std.sys.Stdio.eprintln("unknown command: ${cmd}")
+            usage()
+        }
+    }
+}
+
+fn die(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+    1
+}
+
+fn write_out(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(s))? } catch { _ => () }
+}
+
+fn ensure(c: Cli) -> Result<(str, str), str> needs { http.Client, std.sys.Fs, std.sys.Stdio } {
+    let cookie = load_cookie(c)
+    let csrf = load_csrf(c)
+    let (st, _code) = try { api_status(c, cookie)? } catch { _ => return .Err("cannot reach the vault service") }
+    if st.unlocked {
+        let c2 = if st.csrf is .Some(t) { t } else { csrf }
+        return .Ok((cookie, c2))
+    }
+    let pw = cached_password(c) ?? return .Err("no cached master password; run `vaultctl unlock --remember` in a terminal")
+    match try { api_unlock(c, pw)? } catch { _ => return .Err("cannot reach the vault service") } {
+        .Ok((tok, csrf2)) => {
+            save_cookie(c, tok) ?? ()
+            save_csrf(c, csrf2) ?? ()
+            .Ok((tok, csrf2))
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+fn cmd_status() -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let c = Cli.new()
+    let cookie = load_cookie(c)
+    let (st, _code) = try { api_status(c, cookie)? } catch { _ => return die("cannot reach the vault service") }
+    write_out("{\"initialized\":${st.initialized},\"unlocked\":${st.unlocked},\"backend\":\"${c.base}\"}\n")
+    0
+}
+
+fn cmd_unlock(args: Vec<str>) -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } {
+    let c = Cli.new()
+    let remember = args.contains("--remember")
+    // password: stdin if any, else the 0600 cache. Never argv / env.
+    let b = std.bytes.Bytes.new()
+    while try { std.sys.Stdio.read_in(mut b)? } catch { _ => 0 } > 0 {}
+    let from_stdin = (b.to_str() ?? "").trim()
+    let pw = if !from_stdin.is_empty() {
+        from_stdin
+    } else if cached_password(c) is .Some(p) {
+        p
+    } else {
+        // Masked TTY prompt (same contract as the Go CLI).
+        let raw = try { std.sys.Tty.prompt_no_echo("Master password: ", 1024)? } catch { _ => return die("no password on stdin and no cached master password") }
+        (raw.to_str() ?? "").trim()
+    }
+    match try { api_unlock(c, pw)? } catch { _ => return die("cannot reach the vault service") } {
+        .Ok((tok, csrf)) => {
+            save_cookie(c, tok) ?? return die("cannot write session")
+            save_csrf(c, csrf) ?? return die("cannot write csrf")
+            if remember {
+                save_password(c, pw) ?? return die("cannot cache password")
+            }
+            0
+        }
+        .Err(e) => die(e)
+    }
+}
+
+fn cmd_lock() -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let c = Cli.new()
+    let cookie = load_cookie(c)
+    let csrf = load_csrf(c)
+    if !cookie.is_empty() {
+        let _ = try { api_lock(c, cookie, csrf)? } catch { _ => .Ok(0u16) }
+    }
+    clear_session(c)
+    clear_password(c)
+    0
+}
+
+fn cmd_list() -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let c = Cli.new()
+    let (cookie, csrf) = match ensure(c) { .Ok(p) => p, .Err(e) => return die(e) }
+    match try { api_list(c, cookie, csrf)? } catch { _ => return die("cannot reach the vault service") } {
+        .Ok((names, _)) => {
+            for n in names {
+                write_out("${n}\n")
+            }
+            0
+        }
+        .Err(e) => die(e)
+    }
+}
+
+fn cmd_get(args: Vec<str>) -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 {
+        return die("usage: vaultctl get <name>")
+    }
+    let c = Cli.new()
+    let (cookie, csrf) = match ensure(c) { .Ok(p) => p, .Err(e) => return die(e) }
+    match try { api_get(c, args[1], cookie, csrf)? } catch { _ => return die("cannot reach the vault service") } {
+        .Ok((value, _)) => {
+            write_out(value)
+            0
+        }
+        .Err(e) => die(e)
+    }
+}
+
+fn cmd_set(args: Vec<str>) -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 3 {
+        return die("usage: vaultctl set <name> <value>")
+    }
+    let c = Cli.new()
+    let (cookie, csrf) = match ensure(c) { .Ok(p) => p, .Err(e) => return die(e) }
+    match try { api_set(c, args[1], args[2], cookie, csrf)? } catch { _ => return die("cannot reach the vault service") } {
+        .Ok(_) => 0,
+        .Err(e) => die(e)
+    }
+}
+
+fn cmd_delete(args: Vec<str>) -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 {
+        return die("usage: vaultctl delete <name>")
+    }
+    let c = Cli.new()
+    let (cookie, csrf) = match ensure(c) { .Ok(p) => p, .Err(e) => return die(e) }
+    match try { api_delete(c, args[1], cookie, csrf)? } catch { _ => return die("cannot reach the vault service") } {
+        .Ok(_) => 0,
+        .Err(e) => die(e)
+    }
+}
+
+fn cmd_audit(args: Vec<str>) -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let n = if args.len() >= 2 { std.num.parse_u64(args[1]) ?? 100 } else { 100 }
+    let c = Cli.new()
+    let (cookie, csrf) = match ensure(c) { .Ok(p) => p, .Err(e) => return die(e) }
+    match try { api_audit(c, n, cookie, csrf)? } catch { _ => return die("cannot reach the vault service") } {
+        .Ok((recs, _)) => {
+            for r in recs {
+                write_out("${std.json.encode<AuditRec>(r)}\n")
+            }
+            0
+        }
+        .Err(e) => die(e)
+    }
+}
+
+fn cmd_change_password(args: Vec<str>) -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 3 {
+        return die("usage: vaultctl change-password <current> <new>")
+    }
+    let c = Cli.new()
+    let (cookie, csrf) = match ensure(c) { .Ok(p) => p, .Err(e) => return die(e) }
+    match try { api_change_password(c, args[1], args[2], cookie, csrf)? } catch { _ => return die("cannot reach the vault service") } {
+        .Ok(_) => 0,
+        .Err(e) => die(e)
+    }
+}
+
+fn cmd_exec(args: Vec<str>) -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Tty } {
+    if args.len() < 2 {
+        return die("usage: vaultctl exec <name> [--env VAR | --credfile VAR] -- <command> [args...]")
+    }
+    let name = args.get_cloned(1) ?? return die("usage: vaultctl exec <name> ...")
+    let child = Vec.new<str>()
+    let env_var = name.clone()
+    let credfile_var = ""
+    let i = 0u64
+    loop (i: u64 = 2) {
+        if i >= args.len() { break }
+        let a = args.get_cloned(i) ?? ""
+        if a == "--env" && i + 1 < args.len() {
+            env_var = args.get_cloned(i + 1) ?? ""
+            i += 2
+            continue(i)
+        }
+        if a == "--credfile" && i + 1 < args.len() {
+            credfile_var = args.get_cloned(i + 1) ?? ""
+            env_var = ""
+            i += 2
+            continue(i)
+        }
+        if a == "--fd" { return die("--fd is not supported; use --credfile") }
+        if a == "--" {
+            for j in (i + 1)..args.len() {
+                child.push(args.get_cloned(j) ?? "")
+            }
+            break
+        }
+        return die("usage: vaultctl exec <name> [--env VAR | --credfile VAR] -- <command> [args...]")
+    }
+    if child.is_empty() { return die("missing command after --") }
+    let c = Cli.new()
+    let (cookie, csrf) = match ensure(c) { .Ok(p) => p, .Err(e) => return die(e) }
+    let value = match try { api_get(c, name, cookie, csrf)? } catch { _ => return die("cannot reach the vault service") } {
+        .Ok((v, _)) => v,
+        .Err(e) => return die(e)
+    }
+    if !credfile_var.is_empty() {
+        return run_credfile(credfile_var, value, child)
+    }
+    run_env(env_var, value, child)
+}
+
+fn run_env(var: str, value: str, child: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    // `env VAR=value child args...` so the secret rides the child environment
+    // without us having to copy the parent environment.
+    let cmd = std.sys.command("env")
+    std.sys.arg(mut cmd, "${var}=${value}")
+    for a in child {
+        std.sys.arg(mut cmd, a)
+    }
+    run_child_masked(cmd, value)
+}
+
+fn run_credfile(var: str, value: str, child: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let dir = "/tmp/vaultctl-cred-${std.sys.Clock.now()}"
+    try { std.sys.Fs.make_dir_all(dir)? } catch { _ => return 1 }
+    let path = std.path.join(dir, "secret")
+    try { std.sys.Fs.write_durable(path, std.bytes.of_str(value), std.os.SyncMode.Stable)? } catch { _ => {
+        let _ = try { std.sys.Fs.remove_tree(dir)? } catch { _ => () }
+        return 1
+    } }
+    let cmd = std.sys.command("env")
+    std.sys.arg(mut cmd, "${var}=${path}")
+    for a in child {
+        std.sys.arg(mut cmd, a)
+    }
+    let rc = run_child_masked(cmd, value)
+    let _ = try { std.sys.Fs.remove_tree(dir)? } catch { _ => () }
+    rc
+}
+
+// Streams the child: stdin is inherited (MCP stdio works), stdout and
+// stderr are captured line by line and re-emitted with the secret masked.
+fn run_child_masked(cmd: std.sys.Command, secret: str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { _ => return 1 }
+    let out_buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    // stream until the child exits; keep partial lines buffered
+    let exited = false
+    while !exited {
+        if try { child.try_wait()? } catch { _ => .None } is .Some(_) {
+            exited = true
+        }
+        while try { child.read_stdout_some(mut out_buf)? } catch { _ => 0 } > 0 {
+            flush_lines(mut out_buf, secret)
+        }
+        while try { child.read_stderr_some(mut err_buf)? } catch { _ => 0 } > 0 {
+            flush_lines(mut err_buf, secret)
+        }
+    }
+    // final drain after exit
+    while try { child.read_stdout_some(mut out_buf)? } catch { _ => 0 } > 0 {
+        flush_lines(mut out_buf, secret)
+    }
+    while try { child.read_stderr_some(mut err_buf)? } catch { _ => 0 } > 0 {
+        flush_lines(mut err_buf, secret)
+    }
+    // whatever is left without a trailing newline
+    let tail = out_buf.to_str() ?? ""
+    if !tail.is_empty() {
+        write_out("${mask_line(tail.clone(), secret)}\n")
+    }
+    let tail = err_buf.to_str() ?? ""
+    if !tail.is_empty() {
+        write_out("${mask_line(tail.clone(), secret)}\n")
+    }
+    let exit = try { child.wait()? } catch { _ => return 1 }
+    match exit {
+        .Code { code } => code,
+        _ => 1,
+    }
+}
+
+// Emits complete lines from the buffer and keeps the trailing partial line.
+fn flush_lines(mut buf: std.bytes.Bytes, secret: str) needs { std.sys.Stdio } {
+    let text = buf.to_str() ?? ""
+    let out = std.bytes.Bytes.new()
+    let rest = ""
+    for ln in text.lines() {
+        out.push_str("${mask_line(ln.clone(), secret)}\n")
+    }
+    // keep the tail after the last newline
+    if try { text.rfind("\n")? } catch { _ => 0u64 } > 0 {
+        let i = try { text.rfind("\n")? } catch { _ => 0u64 }
+        rest = text[i + 1..].clone()
+    } else {
+        rest = text.clone()
+    }
+    buf.clear()
+    buf.push_str(rest)
+    let _ = try { std.sys.Stdio.write_out(out.view_of())? } catch { _ => () }
+}
+
+fn emit_masked(text: str, secret: str) needs { std.sys.Stdio } {
+    let lines = text.lines()
+    for ln in lines {
+        write_out("${mask_line(ln.clone(), secret)}\n")
+    }
+}

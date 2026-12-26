@@ -1,0 +1,132 @@
+namespace vaultblood
+
+// Vault file v1 — byte-compatible with Python app.py:
+//   PBKDF2-HMAC-SHA256 (600k) -> 32-byte key, AES-256-GCM per value,
+//   hex salt / nonce / ct. The plain JSON shape matches save_vault() output.
+
+@derive(std.Json)
+pub struct Sealed {
+    pub nonce: str,
+    pub ct: str,
+}
+
+@derive(std.Json)
+pub struct Entry {
+    pub nonce: str,
+    pub ct: str,
+    pub host: Option<str> = .None,
+    pub tier_min: Option<str> = .None,
+    pub needs_approval: Option<bool> = .None,
+}
+
+@derive(std.Json)
+pub struct VaultFile {
+    pub version: u64,
+    pub kdf: str,
+    pub iterations: u32,
+    pub salt: str,
+    pub verifier: Sealed,
+    pub entries: Map<str, Entry>,
+}
+
+pub const VERIFIER_PLAINTEXT: str = "credentials-vault::unlock::ok\x00END"
+pub const DEFAULT_ITERATIONS: u32 = 600000
+pub const MIN_PASSWORD_LEN: u64 = 8
+
+pub fn hex_decode(s: str) -> Vec<u8> fails { std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    b.push_hex_decoded(s)?
+    return std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn hex_encode(bytes: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    for x in bytes {
+        b.push_hex(x.to_u64(), 2, std.enc.Case.Lower)
+    }
+    b.to_str() ?? ""
+}
+
+pub fn derive_key(password: str, salt: [u8], iterations: u32) -> Vec<u8> fails { std.crypto.Pbkdf2Error } {
+    let pw = std.bytes.of_str(password)
+    return std.crypto.pbkdf2_hmac_sha256(pw, salt, iterations, 32)?
+}
+
+pub fn new_nonce() -> [u8; 12] needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(12)?
+    let n = [0u8; 12]
+    for i in 0..12 {
+        n[i] = raw[i]
+    }
+    n
+}
+
+pub fn seal(key: [u8], nonce: [u8], plaintext: [u8]) -> Vec<u8> fails { std.crypto.AeadError } {
+    let out = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_seal(key, nonce, std.bytes.of_str(""), plaintext, mut out)?
+    return std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn open(key: [u8], nonce: [u8], ct: [u8]) -> Vec<u8> fails { std.crypto.AeadError } {
+    let out = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_open(key, nonce, std.bytes.of_str(""), ct, mut out)?
+    return std.bytes.Bytes.into_vec(move out)
+}
+
+// Returns the derived key on success, .None when the password is wrong
+// (including any AES-GCM tag failure or bad hex).
+pub fn try_unlock(v: VaultFile, password: str) -> Option<Vec<u8>> {
+    let salt = try { hex_decode(v.salt)? } catch { _ => return .None }
+    let key = try { derive_key(password, salt, v.iterations)? } catch { _ => return .None }
+    let nonce = try { hex_decode(v.verifier.nonce)? } catch { _ => return .None }
+    let ct = try { hex_decode(v.verifier.ct)? } catch { _ => return .None }
+    let pt = try { open(key, nonce, ct)? } catch { _ => return .None }
+    if !std.crypto.ct_eq(pt, std.bytes.of_str(VERIFIER_PLAINTEXT)) {
+        return .None
+    }
+    .Some(key)
+}
+
+// Python: encrypt(value) with a fresh nonce; here the caller supplies one.
+pub fn seal_entry_hex(key: [u8], nonce: [u8; 12], value: str) -> (str, str) fails { std.crypto.AeadError } {
+    let ct = seal(key, nonce, std.bytes.of_str(value))?
+    return (hex_encode(nonce), hex_encode(ct))
+}
+
+pub fn open_entry(key: [u8], e: Entry) -> Option<Vec<u8>> {
+    let nonce = try { hex_decode(e.nonce)? } catch { _ => return .None }
+    let ct = try { hex_decode(e.ct)? } catch { _ => return .None }
+    let pt = try { open(key, nonce, ct)? } catch { _ => return .None }
+    .Some(pt)
+}
+
+// Same contract as app.py valid_name and the Go CLI's ValidName:
+// ^[A-Za-z0-9_.\-]+$, 1-128 chars.
+pub fn valid_name(name: str) -> bool {
+    if name.len() < 1 || name.len() > 128 {
+        return false
+    }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+            || c == '_' || c == '-' || c == '.'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn load(path: str) -> VaultFile needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let raw = std.sys.Fs.read_text(path)?
+    return std.json.decode<VaultFile>(raw)?
+}
+
+// Atomic save: write a sibling temp with 0600 then rename over the target,
+// matching save_vault()'s durability without the fsync dance (std.sys.Fs
+// has no directory sync; the rename is still atomic on POSIX).
+pub fn save(path: str, v: VaultFile) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    std.json.encode_pretty_into<VaultFile>(v, std.json.PrettyOptions { indent: 2, max_output: 0 }, mut buf)
+    std.sys.Fs.write_durable(path, buf.view_of(), std.os.SyncMode.Stable)?
+}

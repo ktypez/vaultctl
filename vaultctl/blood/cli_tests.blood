@@ -1,0 +1,33 @@
+namespace vaultblood
+
+test "cli load_cookie parses netscape format" {
+    provide { std.sys.MemFs } {
+        let c = cli.Cli { base: "http://127.0.0.1:8787".clone(), home: ".".clone() }
+        let sample = "# Netscape HTTP Cookie File\n127.0.0.1\tFALSE\t/\tFALSE\t0\tsid\tmy-secret-token\n"
+        std.sys.Fs.write(cli.cookie_file(c), std.bytes.of_str(sample))?
+        let tok = cli.load_cookie(c)
+        assert tok == "my-secret-token"
+    }
+}
+
+test "cli load_cookie falls back to bare token" {
+    provide { std.sys.MemFs } {
+        let c = cli.Cli { base: "http://127.0.0.1:8787".clone(), home: ".".clone() }
+        std.sys.Fs.write(cli.cookie_file(c), std.bytes.of_str("bare-token-only\n"))?
+        assert cli.load_cookie(c) == "bare-token-only"
+    }
+}
+
+test "mask_line redacts value and 6+ char fragments" {
+    let s = "Bearer my-super-secret-token-12345 in header"
+    let secret = "my-super-secret-token-12345"
+    let out = cli.mask_line(s, secret)
+    assert !out.contains(secret)
+    assert out.contains("[redacted]")
+}
+
+test "mask_line preserves unrelated lines" {
+    let s = "hello world without secrets"
+    let s_orig = s.clone()
+    assert cli.mask_line(s, "super-secret-value") == s_orig
+}

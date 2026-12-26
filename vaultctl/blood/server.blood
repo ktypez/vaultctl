@@ -1,0 +1,594 @@
+namespace vaultblood
+
+// HTTP surface matching app.py. All 12 routes live; handlers share state
+// through the VaultStore service. Values are never logged and never echoed
+// outside GET /api/entries/:name.
+
+pub const SESSION_TTL_MS: u64 = 30 * 60 * 1000
+pub const COOKIE_NAME: str = "sid"
+
+@derive(std.Json)
+pub struct ErrorBody { pub error: str }
+
+@derive(std.Json)
+pub struct OkBody { pub ok: bool }
+
+@derive(std.Json)
+pub struct StatusBody {
+    pub initialized: bool,
+    pub unlocked: bool,
+    pub csrf: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct UnlockReq { pub password: str }
+
+@derive(std.Json)
+pub struct UnlockOk { pub ok: bool, pub csrf: str }
+
+@derive(std.Json)
+pub struct SetupReq {
+    pub password: str,
+    pub confirm: str,
+}
+
+@derive(std.Json)
+pub struct SetupOk { pub ok: bool, pub csrf: str }
+
+@derive(std.Json)
+pub struct ChangePwReq {
+    pub current: str,
+    pub new: str,
+    pub confirm: str,
+}
+
+@derive(std.Json)
+pub struct EntryMeta {
+    pub host: Option<str> = .None,
+    pub needs_approval: bool = false,
+    pub tier_min: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct EntriesBody {
+    pub entries: Vec<str>,
+    pub meta: Map<str, EntryMeta>,
+}
+
+@derive(std.Json)
+pub struct ValueBody {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(std.Json)
+pub struct SetReq {
+    pub name: str,
+    pub value: str,
+    pub host: Option<str> = .None,
+    pub tier_min: Option<str> = .None,
+    pub needs_approval: Option<bool> = .None,
+}
+
+@derive(std.Json)
+pub struct SetOk { pub ok: bool, pub name: str }
+
+@derive(std.Json)
+pub struct PatchOk { pub ok: bool, pub name: str, pub meta: EntryMeta }
+
+@derive(std.Json)
+pub struct AuditBody {
+    pub entries: Vec<AuditRecord>,
+    pub total: u64,
+}
+
+fn with_security_headers(r: http.Response) -> http.Response {
+    r.clone()
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("X-Frame-Options", "DENY")
+        .with_header("Referrer-Policy", "no-referrer")
+}
+
+fn err_json(status: u16, msg: str) -> http.Response {
+    with_security_headers(http.Response.json(status, ErrorBody { error: msg.clone() }))
+}
+
+fn cookie_sid(req: http.Request) -> str {
+    let raw = req.header("Cookie") ?? return ""
+    for part in raw.split(";") {
+        let t = part.trim()
+        if t.starts_with("sid=") {
+            return t[4..].clone()
+        }
+    }
+    ""
+}
+
+fn set_cookie_header(token: str) -> str {
+    "${COOKIE_NAME}=${token}; HttpOnly; SameSite=Lax; Path=/"
+}
+
+fn vault_path() -> str needs { std.sys.Env } {
+    let dir = std.sys.Env.var("VAULT_DATA_DIR") ?? "."
+    std.path.join(dir, "credentials.enc")
+}
+
+fn audit_path() -> str needs { std.sys.Env } {
+    let dir = std.sys.Env.var("VAULT_DATA_DIR") ?? "."
+    std.path.join(dir, "audit.jsonl")
+}
+
+fn peer_ip(req: http.Request) -> str {
+    // Python's request.remote_addr; loopback service so host is enough.
+    req.header("X-Forwarded-For") ?? ""
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+fn audit(action: str, name: str, decision: str, reason: str, remote: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    let ts = std.time.format_rfc3339(t)
+    audit_append(audit_path(), AuditRecord {
+        ts, action: action.clone(), name: name.clone(), decision: decision.clone(), reason: reason.clone(), remote: remote.clone(),
+    })
+}
+
+fn json_body(req: http.Request) -> str {
+    std.text.from_utf8_slice(req.body_bytes()) ?? "{}"
+}
+
+// --- handlers ---
+
+fn handle_status(req: http.Request) -> http.Response needs { VaultStore, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let token = cookie_sid(req)
+    let initialized = try { std.sys.Fs.exists(vault_path())? } catch { _ => false }
+    match VaultStore.session_get(token, now_ms(), SESSION_TTL_MS) {
+        .Some(s) => with_security_headers(http.Response.json(200, StatusBody {
+            initialized,
+            unlocked: true,
+            csrf: .Some(s.csrf.clone()),
+        })),
+        .None => with_security_headers(http.Response.json(200, StatusBody {
+            initialized,
+            unlocked: false,
+        })),
+    }
+}
+
+fn handle_setup(mut req: http.Request) -> http.Response needs { VaultStore, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.crypto.AeadError, std.crypto.Pbkdf2Error, std.os.Errno, std.sys.IoError } {
+    let path = vault_path()
+    if try { std.sys.Fs.exists(path)? } catch { _ => false } {
+        return err_json(400, "Vault already initialized")
+    }
+    let parsed = try { std.json.decode<SetupReq>(json_body(req))? } catch { _ => return err_json(400, "invalid json") }
+    if parsed.password != parsed.confirm {
+        return err_json(400, "Passwords do not match")
+    }
+    if parsed.password.len() < MIN_PASSWORD_LEN {
+        return err_json(400, "Password must be at least 8 characters")
+    }
+    let salt_raw = std.sys.Random.bytes(16)?
+    let salt = [0u8; 16]
+    for i in 0..16 {
+        salt[i] = salt_raw[i]
+    }
+    let key = derive_key(parsed.password, salt, DEFAULT_ITERATIONS)?
+    let nonce = new_nonce()?
+    let vct = seal(key, nonce, std.bytes.of_str(VERIFIER_PLAINTEXT))?
+    let v = VaultFile {
+        version: 1,
+        kdf: "pbkdf2-hmac-sha256".clone(),
+        iterations: DEFAULT_ITERATIONS,
+        salt: hex_encode(salt),
+        verifier: Sealed { nonce: hex_encode(nonce), ct: hex_encode(vct) },
+        entries: Map.new<str, Entry>(),
+    }
+    save(path, v)?
+    let token = random_token()?
+    let csrf = random_token()?
+    VaultStore.session_put(token.clone(), Session { key, csrf: csrf.clone(), expires_ms: now_ms() + SESSION_TTL_MS })
+    audit("setup", "*", "allow", "ok", peer_ip(req))
+    with_security_headers(
+        http.Response.json(200, SetupOk { ok: true, csrf })
+            .with_added_header("Set-Cookie", set_cookie_header(token))
+    )
+}
+
+fn random_token() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(32)?
+    hex_encode(raw)
+}
+
+fn handle_unlock(mut req: http.Request) -> http.Response needs { VaultStore, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let path = vault_path()
+    if !try { std.sys.Fs.exists(path)? } catch { _ => false } {
+        return err_json(400, "Vault not initialized")
+    }
+    let ip = peer_ip(req)
+    let retry = VaultStore.retry_after(ip, now_ms())
+    if retry > 0 {
+        return err_json(429, "Too many failed unlock attempts. Try again later.")
+            .with_added_header("Retry-After", "${retry}")
+    }
+    let parsed = try { std.json.decode<UnlockReq>(json_body(req))? } catch { _ => return err_json(400, "invalid json") }
+    let v = try { load(path)? } catch { _ => return err_json(500, "vault load failed") }
+    match try_unlock(v, parsed.password) {
+        .None => {
+            VaultStore.record_failure(ip, now_ms())
+            audit("unlock", "*", "deny", "bad_password", ip)
+            err_json(401, "Incorrect master password")
+        }
+        .Some(key) => {
+            VaultStore.record_success(ip)
+            let token = try { random_token()? } catch { _ => return err_json(500, "internal") }
+            let csrf = try { random_token()? } catch { _ => return err_json(500, "internal") }
+            VaultStore.session_put(token.clone(), Session { key, csrf: csrf.clone(), expires_ms: now_ms() + SESSION_TTL_MS })
+            audit("unlock", "*", "allow", "ok", ip)
+            with_security_headers(
+                http.Response.json(200, UnlockOk { ok: true, csrf })
+                    .with_added_header("Set-Cookie", set_cookie_header(token))
+            )
+        }
+    }
+}
+
+fn handle_lock(mut req: http.Request) -> http.Response needs { VaultStore, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match session_from_request(mut req) {
+        .None => err_json(401, "locked"),
+        .Some((token, _s)) => {
+            VaultStore.session_drop(token)
+            audit("lock", "*", "allow", "ok", peer_ip(req))
+            with_security_headers(
+                http.Response.json(200, OkBody { ok: true })
+                    .with_added_header("Set-Cookie", "${COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
+            )
+        }
+    }
+}
+
+// Session check only (GET routes). Returns .Some((token, session)).
+fn session_from_request(mut req: http.Request) -> Option<(str, Session)> needs { VaultStore, std.sys.Clock } {
+    let token = cookie_sid(req)
+    if token.is_empty() {
+        return .None
+    }
+    match VaultStore.session_get(token.clone(), now_ms(), SESSION_TTL_MS) {
+        .None => .None,
+        .Some(s) => .Some((token, s)),
+    }
+}
+
+// Session + constant-time CSRF check (state-changing routes).
+fn auth_from_request(mut req: http.Request) -> Option<(str, Session)> needs { VaultStore, std.sys.Clock } {
+    let pair = session_from_request(mut req) ?? return .None
+    let sent = req.header("X-CSRF-Token") ?? ""
+    if !std.crypto.ct_eq(std.bytes.of_str(pair.1.csrf), std.bytes.of_str(sent)) {
+        return .None
+    }
+    .Some(pair)
+}
+
+fn entry_meta_of(e: Entry) -> EntryMeta {
+    EntryMeta {
+        host: e.host.clone(),
+        needs_approval: e.needs_approval ?? false,
+        tier_min: e.tier_min.clone(),
+    }
+}
+
+fn handle_list_entries(mut req: http.Request) -> http.Response needs { VaultStore, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match session_from_request(mut req) {
+        .None => {
+            audit("list", "*", "deny", "locked", peer_ip(req))
+            err_json(401, "locked")
+        }
+        .Some(_) => {
+            let v = try { load(vault_path())? } catch { _ => return err_json(500, "vault load failed") }
+            let names = Vec.new<str>()
+            for k in v.entries.keys_view() {
+                names.push(k.clone())
+            }
+            names.sort()
+            let meta = Map.new<str, EntryMeta>()
+            for n in names {
+                let e = v.entries.get(n) ?? continue
+                meta.insert(n.clone(), entry_meta_of(e))
+            }
+            let count = names.len()
+            audit("list", "*", "allow", "ok", peer_ip(req))
+            let _ = count
+            with_security_headers(http.Response.json(200, EntriesBody { entries: names, meta }))
+        }
+    }
+}
+
+fn handle_get_entry(mut req: http.Request, name: str) -> http.Response needs { VaultStore, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match session_from_request(mut req) {
+        .None => {
+            audit("get", name, "deny", "locked", peer_ip(req))
+            err_json(401, "locked")
+        }
+        .Some((_, s)) => {
+            let v = try { load(vault_path())? } catch { _ => return err_json(500, "vault load failed") }
+            let e = v.entries.get(name) ?? {
+                audit("get", name, "deny", "not_found", peer_ip(req))
+                return err_json(404, "not found")
+            }
+            let key = s.key
+            match open_entry(key, e) {
+                .None => {
+                    audit("get", name, "deny", "decrypt_failed", peer_ip(req))
+                    err_json(500, "decryption failed")
+                }
+                .Some(pt) => {
+                    let value = try { std.text.from_utf8(pt)? } catch { _ => {
+                        audit("get", name, "deny", "decrypt_failed", peer_ip(req))
+                        return err_json(500, "decryption failed")
+                    } }
+                    audit("get", name, "allow", "ok", peer_ip(req))
+                    with_security_headers(http.Response.json(200, ValueBody { name: name.clone(), value }))
+                }
+            }
+        }
+    }
+}
+
+fn handle_set_entry(mut req: http.Request) -> http.Response needs { VaultStore, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.crypto.AeadError, std.os.Errno, std.sys.IoError } {
+    let name_for_deny = "SET_REQ"
+    match auth_from_request(mut req) {
+        .None => {
+            audit("set", name_for_deny, "deny", "auth", peer_ip(req))
+            err_json(403, "invalid request (bad CSRF token)")
+        }
+        .Some((_, s)) => {
+            let parsed = try { std.json.decode<SetReq>(json_body(req))? } catch { _ => return err_json(400, "invalid json") }
+            let name = parsed.name.trim()
+            if !valid_name(name) {
+                return err_json(400, "invalid name: use letters, numbers, . - _ (1-128 chars)")
+            }
+            let v = try { load(vault_path())? } catch { _ => return err_json(500, "vault load failed") }
+            let created = !v.entries.contains(name)
+            let prev = v.entries.lookup(name)
+            let nonce = new_nonce()?
+            let (n_hex, ct_hex) = seal_entry_hex(s.key, nonce, parsed.value)?
+            let e = Entry { nonce: n_hex, ct: ct_hex, host: .None, tier_min: .None, needs_approval: .None }
+            match prev {
+                .Some(p) => {
+                    e.host = if parsed.host is .Some(h) { .Some(h.clone()) } else { p.host.clone() }
+                    e.tier_min = if parsed.tier_min is .Some(t) { .Some(t.clone()) } else { p.tier_min.clone() }
+                    e.needs_approval = if parsed.needs_approval is .Some(a) { .Some(a) } else { p.needs_approval.clone() }
+                }
+                .None => {
+                    e.host = parsed.host.clone()
+                    e.tier_min = parsed.tier_min.clone()
+                    e.needs_approval = parsed.needs_approval.clone()
+                }
+            }
+            v.entries.insert(name.clone(), e)
+            save(vault_path(), v)?
+            audit("set", name, "allow", "ok", peer_ip(req))
+            with_security_headers(http.Response.json(200, SetOk { ok: true, name: name.clone() }))
+        }
+    }
+}
+
+fn handle_patch_entry(mut req: http.Request, name: str) -> http.Response needs { VaultStore, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    match auth_from_request(mut req) {
+        .None => {
+            audit("meta", name, "deny", "auth", peer_ip(req))
+            err_json(403, "invalid request (bad CSRF token)")
+        }
+        .Some(_) => {
+            let v = try { load(vault_path())? } catch { _ => return err_json(500, "vault load failed") }
+            let e = v.entries.get(name) ?? {
+                audit("meta", name, "deny", "not_found", peer_ip(req))
+                return err_json(404, "not found")
+            }
+            // Metadata-only: keep nonce/ct untouched. Cursor-based read of the
+            // request body; missing fields leave the entry as-is.
+            let raw = json_body(req)
+            let c = std.json.Cursor.new(std.bytes.of_str(raw))
+            match try { c.get_field("host")? } catch { _ => .None } {
+                .Some(hc) => {
+                    let hv = try { hc.as_str()? } catch { _ => "" }
+                    if hv.is_empty() {
+                        e.host = .None
+                    } else {
+                        e.host = .Some(hv.clone())
+                    }
+                }
+                .None => ()
+            }
+            match try { c.get_field("tier_min")? } catch { _ => .None } {
+                .Some(tc) => {
+                    let tv = try { tc.as_str()? } catch { _ => "" }
+                    if tv.is_empty() {
+                        e.tier_min = .None
+                    } else {
+                        e.tier_min = .Some(tv.clone())
+                    }
+                }
+                .None => ()
+            }
+            match try { c.get_field("needs_approval")? } catch { _ => .None } {
+                .Some(nc) => {
+                    let nb = try { nc.as_bool()? } catch { _ => false }
+                    if nb {
+                        e.needs_approval = .Some(true)
+                    } else {
+                        e.needs_approval = .None
+                    }
+                }
+                .None => ()
+            }
+            v.entries.insert(name.clone(), e.clone())
+            save(vault_path(), v)?
+            audit("meta", name, "allow", "ok", peer_ip(req))
+            with_security_headers(http.Response.json(200, PatchOk { ok: true, name: name.clone(), meta: entry_meta_of(e) }))
+        }
+    }
+}
+
+fn handle_delete_entry(mut req: http.Request, name: str) -> http.Response needs { VaultStore, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    match auth_from_request(mut req) {
+        .None => {
+            audit("delete", name, "deny", "auth", peer_ip(req))
+            err_json(403, "invalid request (bad CSRF token)")
+        }
+        .Some(_) => {
+            let v = try { load(vault_path())? } catch { _ => return err_json(500, "vault load failed") }
+            if !v.entries.contains(name) {
+                audit("delete", name, "deny", "not_found", peer_ip(req))
+                return err_json(404, "not found")
+            }
+            let _ = v.entries.remove(name)
+            save(vault_path(), v)?
+            audit("delete", name, "allow", "ok", peer_ip(req))
+            with_security_headers(http.Response.json(200, OkBody { ok: true }))
+        }
+    }
+}
+
+fn handle_change_password(mut req: http.Request) -> http.Response needs { VaultStore, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.crypto.AeadError, std.crypto.Pbkdf2Error, std.os.Errno, std.sys.IoError } {
+    let pair = auth_from_request(mut req) ?? return err_json(403, "invalid request (bad CSRF token)")
+    let parsed = try { std.json.decode<ChangePwReq>(json_body(req))? } catch { _ => return err_json(400, "invalid json") }
+    if parsed.new != parsed.confirm {
+        return err_json(400, "New passwords do not match")
+    }
+    if parsed.new.len() < MIN_PASSWORD_LEN {
+        return err_json(400, "New password must be at least 8 characters")
+    }
+    let v = try { load(vault_path())? } catch { _ => return err_json(500, "vault load failed") }
+    let salt = try { hex_decode(v.salt)? } catch { _ => return err_json(500, "vault load failed") }
+    let cur_key = derive_key(parsed.current, salt, v.iterations)?
+    let (token, s) = pair
+    if !std.crypto.ct_eq(cur_key, s.key) {
+        return err_json(400, "Current password is incorrect")
+    }
+    // Re-encrypt verifier + every entry under the new key, preserving metadata.
+    let salt_raw = std.sys.Random.bytes(16)?
+    let new_salt = [0u8; 16]
+    for i in 0..16 {
+        new_salt[i] = salt_raw[i]
+    }
+    let new_key = derive_key(parsed.new, new_salt, DEFAULT_ITERATIONS)?
+    let vnonce = new_nonce()?
+    let vct = seal(new_key, vnonce, std.bytes.of_str(VERIFIER_PLAINTEXT))?
+    let entries = Map.new<str, Entry>()
+    for k in v.entries.keys_view() {
+        let e = v.entries.get(k) ?? continue
+        let pt = match open_entry(cur_key, e) {
+            .None => {
+                audit("change_password", "*", "deny", "decrypt_failed", peer_ip(req))
+                return err_json(500, "decryption failed")
+            }
+            .Some(p) => p
+        }
+        let en = new_nonce()?
+        let ect = seal(new_key, en, pt)?
+        entries.insert(k.clone(), Entry {
+            nonce: hex_encode(en),
+            ct: hex_encode(ect),
+            host: e.host.clone(),
+            tier_min: e.tier_min.clone(),
+            needs_approval: e.needs_approval.clone(),
+        })
+    }
+    save(vault_path(), VaultFile {
+        version: 1,
+        kdf: "pbkdf2-hmac-sha256".clone(),
+        iterations: DEFAULT_ITERATIONS,
+        salt: hex_encode(new_salt),
+        verifier: Sealed { nonce: hex_encode(vnonce), ct: hex_encode(vct) },
+        entries,
+    })?
+    VaultStore.sessions_rekey(token.clone(), new_key.clone(), now_ms(), SESSION_TTL_MS)
+    audit("change_password", "*", "allow", "ok", peer_ip(req))
+    with_security_headers(http.Response.json(200, OkBody { ok: true }))
+}
+
+fn handle_audit(mut req: http.Request) -> http.Response needs { VaultStore, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match session_from_request(mut req) {
+        .None => err_json(401, "locked"),
+        .Some(_) => {
+            let want = 100u64
+            let (records, total) = audit_tail(audit_path(), want)
+            with_security_headers(http.Response.json(200, AuditBody { entries: records, total }))
+        }
+    }
+}
+
+fn not_implemented(name: str) -> http.Response {
+    err_json(501, "TODO: ${name}")
+}
+
+layer VaultApp: http.App needs { VaultStore, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get,  "/", 0)?
+        b.add(.Get,  "/api/status", 1)?
+        b.add(.Post, "/api/setup", 2)?
+        b.add(.Post, "/api/unlock", 3)?
+        b.add(.Post, "/api/lock", 4)?
+        b.add(.Get,  "/api/entries", 5)?
+        b.add(.Post, "/api/entries", 6)?
+        b.add(.Post, "/api/change-password", 10)?
+        b.add(.Get,  "/api/audit", 11)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        // /api/entries/<name> has no router pattern; dispatch by path.
+        let path = std.text.from_utf8_slice(req.path()) ?? ""
+        if path.starts_with("/api/entries/") {
+            let name = path["/api/entries/".len()..].clone()
+            if !name.is_empty() && !name.contains("/") {
+                match req.head.method {
+                    .Get => return handle_get_entry(mut req, name),
+                    .Patch => return try { handle_patch_entry(mut req, name)? } catch { _ => return err_json(500, "internal") },
+                    .Delete => return try { handle_delete_entry(mut req, name)? } catch { _ => return err_json(500, "internal") },
+                    _ => return with_security_headers(http.Response.wrong_method("GET, PATCH, DELETE"))
+                }
+            }
+        }
+        if http.unmatched_response(req) is .Some(answer) {
+            return with_security_headers(answer)
+        }
+        match req.route_id {
+            0 => with_security_headers(http.Response.text(200, "{\"service\":\"vaultctl\",\"api\":\"/api/status\"}")),
+            1 => handle_status(req),
+            2 => try { handle_setup(mut req)? } catch { _ => err_json(500, "internal") },
+            3 => handle_unlock(mut req),
+            4 => handle_lock(mut req),
+            5 => handle_list_entries(mut req),
+            6 => try { handle_set_entry(mut req)? } catch { _ => err_json(500, "internal") },
+            10 => try { handle_change_password(mut req)? } catch { _ => err_json(500, "internal") },
+            11 => handle_audit(mut req),
+            _ => err_json(404, "not found"),
+        }
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)), VaultStore.Live, VaultApp } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] != "server" {
+            return cli.dispatch(args)
+        }
+        let listener = std.sys.Net.listen(listen_addr(), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close(move listener) ?? () }
+        http.serve_on(listener, http.ServeOptions {}, |_ms: u64| -> http.TickAction { .Continue })?
+        return 0
+    }
+}
+
+fn listen_addr() -> std.sys.SocketAddr needs { std.sys.Env } {
+    let host = std.sys.Env.var("VAULT_HOST") ?? "127.0.0.1"
+    let port = (std.num.parse_u64(std.sys.Env.var("VAULT_PORT") ?? "8787") ?? 8787).to_u16()
+    let ip = if host == "localhost" {
+        std.sys.Ipv4Addr.LOCALHOST
+    } else {
+        try { std.sys.Ipv4Addr.parse(host)? } catch { _ => std.sys.Ipv4Addr.LOCALHOST }
+    }
+    std.sys.SocketAddr.v4(ip, port)
+}
