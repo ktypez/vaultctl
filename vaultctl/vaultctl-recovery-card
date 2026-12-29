@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# vaultctl-recovery-card — print a one-page emergency recovery card for the
+# encrypted vaultctl database backup.
+#
+#   vaultctl-recovery-card [--out DIR]
+#
+# Fills the sibling recovery-card.html template with the local envelope
+# passphrase and backup facts, then renders a PDF with a headless Chromium
+# when one is installed (otherwise it leaves the printable HTML only).
+#
+# The passphrase is read from the 0600 passphrase file and is never written to
+# stdout or included in error messages. Output files are mode 0600 inside a
+# 0700 directory. Move the card off this host (print it, save it in a password
+# manager on another device) and delete the local copies afterwards.
+set -Eeuo pipefail
+umask 077
+
+CFG="${VAULTCTL_BACKUP_CONFIG_DIR:-$HOME/.config/vaultctl-db-backup}"
+BACKUP_REPO="${VAULTCTL_BACKUP_REPO:-ktypez/vaultctl-db-backup}"
+PASSFILE="$CFG/encryption-passphrase"
+TEMPLATE="${VAULTCTL_RECOVERY_TEMPLATE:-}"
+OUT_DIR="$HOME/recovery-card"
+
+usage() {
+  cat <<'EOF'
+Usage: vaultctl-recovery-card [--out DIR]
+
+Creates recovery-card.html and, when a Chromium/Chrome binary is found,
+recovery-card.pdf in DIR (default: ~/recovery-card, mode 0700).
+
+Environment: VAULTCTL_BACKUP_CONFIG_DIR, VAULTCTL_BACKUP_REPO,
+VAULTCTL_RECOVERY_TEMPLATE (path to the HTML template),
+VAULTCTL_CHROME (browser binary to render the PDF).
+EOF
+}
+
+while (( $# )); do
+  case "$1" in
+    --out) shift; OUT_DIR="${1:?--out needs a directory}" ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; echo "error: unknown option: $1" >&2; exit 1 ;;
+  esac
+  shift
+done
+
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+command -v python3 >/dev/null || die "required command not found: python3"
+[[ -f "$PASSFILE" ]] || die "no passphrase file at $PASSFILE — run install-backup.sh first (or one backup)"
+[[ "$(stat -c '%a' "$PASSFILE")" == 600 ]] || die "passphrase file must be mode 0600, fix with: chmod 600 $PASSFILE"
+
+if [[ -z "$TEMPLATE" ]]; then
+  self="$(readlink -f -- "${BASH_SOURCE[0]}")"
+  TEMPLATE="$(dirname -- "$self")/recovery-card.html"
+fi
+[[ -f "$TEMPLATE" ]] || die "template not found at $TEMPLATE — set VAULTCTL_RECOVERY_TEMPLATE"
+
+mkdir -p -m 700 -- "$OUT_DIR"
+
+# Fill the template off-stdout: the passphrase only ever lands in the HTML file.
+python3 - "$PASSFILE" "$TEMPLATE" "$OUT_DIR/recovery-card.html" "$BACKUP_REPO" <<'PY'
+import html, os, socket, sys, time
+
+passfile, template, out, repo = sys.argv[1:5]
+with open(passfile, encoding="utf-8") as f:
+    pw = f.read().strip()
+if len(pw) < 32:
+    sys.exit("error: passphrase file looks too short; refusing to print a card")
+step = (len(pw) + 3) // 4
+rows = "\n".join(
+    f'      <div class="row">{html.escape(pw[i:i + step])}</div>'
+    for i in range(0, len(pw), step)
+)
+with open(template, encoding="utf-8") as f:
+    doc = f.read()
+for key, value in (
+    ("__PASSPHRASE_ROWS__", rows),
+    ("__PASSPHRASE_ONE__", html.escape(pw)),
+    ("__BACKUP_REPO__", html.escape(repo)),
+    ("__HOST__", html.escape(socket.gethostname())),
+    ("__DATE__", time.strftime("%Y-%m-%d", time.gmtime())),
+):
+    doc = doc.replace(key, value)
+fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    f.write(doc)
+PY
+chmod 600 -- "$OUT_DIR/recovery-card.html"
+
+# Render a PDF when a local Chromium/Chrome exists; HTML alone still prints
+# fine from any browser (Ctrl+P -> Save as PDF, margins: none).
+chrome="${VAULTCTL_CHROME:-}"
+if [[ -z "$chrome" ]]; then
+  for c in chromium chromium-browser google-chrome google-chrome-stable; do
+    command -v "$c" >/dev/null && { chrome="$c"; break; }
+  done
+fi
+
+if [[ -n "$chrome" ]] && command -v "$chrome" >/dev/null 2>&1; then
+  sandbox_args=()
+  [[ "$(id -u)" == 0 ]] && sandbox_args=(--no-sandbox)
+  if "$chrome" --headless --disable-gpu "${sandbox_args[@]}" \
+      --no-pdf-header-footer \
+      --print-to-pdf="$OUT_DIR/recovery-card.pdf" \
+      "file://$OUT_DIR/recovery-card.html" >/dev/null 2>&1 \
+     && [[ -s "$OUT_DIR/recovery-card.pdf" ]]; then
+    chmod 600 -- "$OUT_DIR/recovery-card.pdf"
+    printf 'recovery card: %s\nrecovery card: %s\n' \
+      "$OUT_DIR/recovery-card.html" "$OUT_DIR/recovery-card.pdf"
+  else
+    printf 'recovery card: %s (PDF render failed — open the HTML and print to PDF)\n' \
+      "$OUT_DIR/recovery-card.html"
+  fi
+else
+  printf 'recovery card: %s (no Chromium found — open it in a browser and print to PDF)\n' \
+    "$OUT_DIR/recovery-card.html"
+fi
+
+cat <<'MSG'
+next: move the card off this host (print it / save it on another device),
+then delete ~/recovery-card and empty the printer queue. The files contain
+the envelope passphrase in plaintext.
+MSG

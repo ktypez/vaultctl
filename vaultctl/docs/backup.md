@@ -15,6 +15,22 @@ Two independent keys are required to read a snapshot: the **envelope
 passphrase** (only on the host) and the **vault master password**. Losing both
 the host and the passphrase leaves the snapshots unreadable by design.
 
+## Recovery card
+
+The envelope passphrase has only one copy — this host. `vaultctl-recovery-card`
+(installed alongside the engine) turns it into a one-page card with the restore
+steps below, so a dead host does not take the backups with it:
+
+```sh
+vaultctl-recovery-card             # writes ~/recovery-card/ (0700, files 0600)
+```
+
+It renders a PDF when a Chromium/Chrome is installed; otherwise it leaves the
+printable HTML (open in any browser → print to PDF, margins: none). The
+passphrase is never echoed to the terminal. Move the card off the host (paper
+or a password manager on another device) and delete `~/recovery-card`
+afterwards — the files contain the passphrase in plaintext.
+
 ## Install
 
 Artifacts: `vaultctl/vaultctl-db-backup` (the engine) and

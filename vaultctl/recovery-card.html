@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<title>vaultctl Emergency Recovery Card</title>
+<style>
+  @page { size: A4; margin: 0; }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 210mm; }
+  body {
+    font-family: "Noto Sans Thai", "Noto Sans Thai UI", sans-serif;
+    background: #0b0e14;
+    color: #e6edf3;
+    padding: 14mm 16mm;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  .mono { font-family: "DejaVu Sans Mono", monospace; }
+
+  /* ---- header ---- */
+  .hdr { display: flex; align-items: center; gap: 14px; border-bottom: 2px solid #f6c843; padding-bottom: 12px; }
+  .shield {
+    width: 58px; height: 58px; border-radius: 14px; flex: none;
+    background: linear-gradient(135deg, #f6c843, #d29922);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 30px; color: #0b0e14; font-weight: 800;
+  }
+  .hdr h1 { font-size: 21px; letter-spacing: 2.5px; color: #f6c843; font-weight: 800; }
+  .hdr .th { font-size: 13px; color: #9aa7b8; margin-top: 3px; }
+  .hdr .meta { margin-left: auto; text-align: right; font-size: 10.5px; color: #7d8ea1; line-height: 1.7; }
+  .hdr .meta b { color: #e6edf3; font-weight: 600; }
+
+  /* ---- passphrase ---- */
+  .keycard {
+    margin-top: 14px; border-radius: 14px; padding: 18px 20px 16px;
+    background: linear-gradient(160deg, #18202c, #101623);
+    border: 1px solid #2d3b4e;
+    box-shadow: inset 0 0 40px rgba(246,200,67,.05);
+  }
+  .keycard .label { font-size: 11px; letter-spacing: 3px; color: #f6c843; font-weight: 700; }
+  .keycard .sub { font-size: 10.5px; color: #8b98a9; margin-top: 2px; }
+  .pblock {
+    margin-top: 12px; text-align: center;
+    background: #0a0f18; border: 1px dashed #3b4a61; border-radius: 10px;
+    padding: 14px 10px;
+  }
+  .pblock .row {
+    font-family: "DejaVu Sans Mono", monospace;
+    font-size: 19.5px; letter-spacing: 3.5px; line-height: 1.75;
+    color: #ffd66e; text-shadow: 0 0 12px rgba(246,200,67,.35); white-space: nowrap;
+  }
+  .pblock .one {
+    margin-top: 10px; font-family: "DejaVu Sans Mono", monospace;
+    font-size: 9px; color: #5c6b80; letter-spacing: .3px; word-break: break-all; line-height: 1.5;
+  }
+  .pblock .one b { color: #8b98a9; font-weight: 600; }
+
+  /* ---- facts grid ---- */
+  .grid { display: flex; gap: 10px; margin-top: 12px; }
+  .fact {
+    flex: 1; border-radius: 10px; background: #121924;
+    border: 1px solid #232e3f; padding: 10px 12px;
+  }
+  .fact .k { font-size: 9.5px; letter-spacing: 1.6px; color: #7d8ea1; font-weight: 700; }
+  .fact .v { font-size: 12px; color: #e6edf3; margin-top: 4px; line-height: 1.45; font-weight: 600; }
+  .fact .v small { display: block; font-size: 10px; color: #8b98a9; font-weight: 400; margin-top: 1px; }
+
+  /* ---- restore steps ---- */
+  .sec { margin-top: 14px; }
+  .sec h2 { font-size: 12px; letter-spacing: 2.5px; color: #f6c843; margin-bottom: 8px; }
+  .sec h2 span { color: #7d8ea1; letter-spacing: 0; font-weight: 400; font-size: 11px; }
+  table.steps { width: 100%; border-collapse: collapse; }
+  table.steps td { padding: 6px 8px; border-top: 1px solid #1c2534; vertical-align: top; }
+  tr:first-child td { border-top: none; }
+  td.n { width: 26px; }
+  .num {
+    display: inline-block; width: 20px; height: 20px; border-radius: 6px;
+    background: #1d2a3d; color: #f6c843; font-weight: 800; font-size: 11px;
+    text-align: center; line-height: 20px;
+  }
+  td.cmd { font-family: "DejaVu Sans Mono", monospace; font-size: 10.5px; color: #9ecbff; white-space: nowrap; padding-right: 14px; }
+  td.dsc { font-size: 11px; color: #aeb9c7; line-height: 1.55; }
+
+  /* ---- warning ---- */
+  .warn {
+    margin-top: 14px; border-radius: 10px; padding: 11px 14px;
+    background: linear-gradient(90deg, rgba(248,81,73,.14), rgba(248,81,73,.04));
+    border: 1px solid rgba(248,81,73,.45);
+    font-size: 11px; line-height: 1.6; color: #ffb3ad;
+  }
+  .warn b { color: #ff7b72; letter-spacing: 1px; }
+
+  .foot {
+    margin-top: 12px; display: flex; justify-content: space-between;
+    font-size: 9px; color: #55647a; letter-spacing: .5px;
+  }
+</style>
+</head>
+<body>
+
+  <div class="hdr">
+    <div class="shield">&#128737;</div>
+    <div>
+      <h1>EMERGENCY RECOVERY CARD</h1>
+      <div class="th">บัตรกู้คืนฐานข้อมูล vaultctl — เก็บแยกจากเครื่อง lab เท่านั้น</div>
+    </div>
+    <div class="meta">
+      created <b>__DATE__</b> · host <b>__HOST__</b><br>
+      repo <b>__BACKUP_REPO__</b> (private)<br>
+      schedule <b>Sun 02:00 · 52 snapshots</b>
+    </div>
+  </div>
+
+  <div class="keycard">
+    <div class="label">GPG ENVELOPE PASSPHRASE</div>
+    <div class="sub">กุญแจชั้นนอกของ backup — ไม่มีสำเนาอื่นในโลกนอกจากแผ่นนี้กับเครื่องนี้</div>
+    <div class="pblock">
+__PASSPHRASE_ROWS__
+      <div class="one"><b>one line:</b> __PASSPHRASE_ONE__</div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="fact">
+      <div class="k">WHERE</div>
+      <div class="v">github.com/__BACKUP_REPO__<small>repo private — เช็คทุกรอบก่อน push</small></div>
+    </div>
+    <div class="fact">
+      <div class="k">ENCRYPTION</div>
+      <div class="v">AES-256-GCM ×2 layers<small>DB + envelope — ต้องมี key ทั้งสองชั้น</small></div>
+    </div>
+    <div class="fact">
+      <div class="k">MASTER PASSWORD</div>
+      <div class="v">ไม่อยู่บนแผ่นนี้<small>จำให้ขึ้นใจ — ถอดรหัสรายการต้องใช้</small></div>
+    </div>
+  </div>
+
+  <div class="sec">
+    <h2>RESTORE <span>— กู้คืนเมื่อเครื่องนี้ตาย</span></h2>
+    <table class="steps">
+      <tr><td class="n"><span class="num">1</span></td><td class="cmd">gh repo clone __BACKUP_REPO__</td><td class="dsc">ดึง snapshots ล่าสุดจาก GitHub</td></tr>
+      <tr><td class="n"><span class="num">2</span></td><td class="cmd">gpg --decrypt credentials-YYYYMMDD.gpg</td><td class="dsc">ใส่ passphrase บนแผ่นนี้ → ได้ credentials.enc</td></tr>
+      <tr><td class="n"><span class="num">3</span></td><td class="cmd">systemctl --user stop vaultctl</td><td class="dsc">หยุด service ก่อนแทนไฟล์ทุกครั้ง</td></tr>
+      <tr><td class="n"><span class="num">4</span></td><td class="cmd">cp credentials.enc ~/.local/share/vaultctl/data/</td><td class="dsc">แทนไฟล์ฐานข้อมูล (สำรองไฟล์เดิมไว้ก่อน)</td></tr>
+      <tr><td class="n"><span class="num">5</span></td><td class="cmd">vaultctl list</td><td class="dsc">ปลดล็อกด้วย master password แล้วตรวจรายการ</td></tr>
+    </table>
+  </div>
+
+  <div class="warn">
+    <b>&#9888; CLASSIFIED SHEET</b> &nbsp;ผู้ถือแผ่นนี้ + สิทธิ์เข้าเครื่องนี้ = ถอดรหัส password vault ได้ทั้งหมด · ห้ามถ่ายรูปเก็บในแชท/คลาวด์ · ห้ามวางไว้กับตัวเครื่อง · เก็บในลิ้นหรือที่ปลอดภัยเท่านั้น
+  </div>
+
+  <div class="foot">
+    <div>vaultctl — zero-knowledge credentials vault (Blood)</div>
+    <div>อายุ snapshot ~1 ปี · rotate key: ลบ passphrase file แล้ว script สร้างใหม่เอง</div>
+  </div>
+
+</body>
+</html>

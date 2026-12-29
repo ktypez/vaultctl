@@ -3,6 +3,8 @@
 #
 # Installs three artifacts and arms a weekly user timer:
 #   <bin>/vaultctl-db-backup                     the backup engine   (mode 0700)
+#   <bin>/vaultctl-recovery-card                 emergency card generator (0700)
+#   <bin>/recovery-card.html                     its template            (0600)
 #   <units>/vaultctl-db-backup.service|.timer     user systemd units (mode 0644)
 #
 # It never prints secret material: the GPG envelope passphrase under
@@ -198,6 +200,7 @@ check_deps
 if (( DRY_RUN )); then
   say "dry run — nothing will be changed"
   say "  binary  : $BIN_DIR/vaultctl-db-backup"
+  say "  recovery: $BIN_DIR/vaultctl-recovery-card (+ recovery-card.html template)"
   say "  units   : $UNIT_DIR/${UNIT_NAMES[*]}"
   say "  passphrase: $PASSFILE (generated if absent; never printed)"
   display_skill_targets
@@ -209,6 +212,8 @@ fi
 say "installing backup artifacts"
 run mkdir -p -- "$BIN_DIR" "$UNIT_DIR" "$CFG_DIR"
 install_artifact 'vaultctl-db-backup' "$BIN_DIR/vaultctl-db-backup" 700
+install_artifact 'vaultctl-recovery-card' "$BIN_DIR/vaultctl-recovery-card" 700
+install_artifact 'recovery-card.html' "$BIN_DIR/recovery-card.html" 600
 install_artifact 'systemd/vaultctl-db-backup.service' "$UNIT_DIR/vaultctl-db-backup.service" 644
 install_artifact 'systemd/vaultctl-db-backup.timer' "$UNIT_DIR/vaultctl-db-backup.timer" 644
 install_skill
